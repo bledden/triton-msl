@@ -189,6 +189,7 @@ def dispatch_quant_matmul(
     launch_metadata=None,
     submission_state=None,
     decline=None,
+    memo=None,
 ):
     """Attempt to dispatch the fast quantized-matmul kernel.
 
@@ -236,6 +237,7 @@ def dispatch_quant_matmul(
                 launch_metadata=launch_metadata,
                 submission_state=_submission,
                 decline=decline,
+                memo=memo,
             )
         if descriptor[0] in ("pergroup_int8", "pergroup_int4"):
             return _dispatch_pergroup_int8(
@@ -734,6 +736,24 @@ def _dispatch_pergroup_int8(
         return False
 
 
+def _gemv_cells(tensors, n, k, weight_stride):
+    x, weight, out, scale, zero = tensors
+    return (
+        (x, _FLOAT, k - 1),
+        (weight, _BYTE, (n - 1) * weight_stride + k - 1),
+        (out, _FLOAT, n - 1),
+        (scale, _FLOAT, n - 1),
+        (zero, _FLOAT, n - 1),
+    )
+
+
+def _gemv_access_refusal(tensors, n, k):
+    cells = _gemv_cells(tensors, n, k, k)
+    if not _inside_storage(cells):
+        return _OUTSIDE
+    return _OVERLAP if _output_meets_operand(cells, 2) else None
+
+
 def _dispatch_gemv(
     rt,
     descriptor,
@@ -744,6 +764,7 @@ def _dispatch_gemv(
     launch_metadata=None,
     submission_state=None,
     decline=None,
+    memo=None,
 ):
     """Dispatch the dedicated make_int8_gemv kernel (weight-only int8 decode GEMV).
 
@@ -787,22 +808,24 @@ def _dispatch_gemv(
         Ns = _cdiv(N, int(descriptor[10])) * int(descriptor[10])
         Ks = _source_k(K, descriptor[11] if len(descriptor) > 11 else None)
 
-        def _cells(n, k):
-            return (
-                (kargs[in_idx], _FLOAT, k - 1),
-                (kargs[w_idx], _BYTE, (n - 1) * K + k - 1),
-                (kargs[out_idx], _FLOAT, n - 1),
-                (kargs[scale_idx], _FLOAT, n - 1),
-                (kargs[zero_idx], _FLOAT, n - 1),
-            )
+        tensors = (kargs[in_idx], kargs[w_idx], kargs[out_idx], kargs[scale_idx], kargs[zero_idx])
+        if (Ns, Ks) != (N, K):
+            # A tail needs a live choice between the source domain and the clipped domain.
+            cells = _gemv_cells(tensors, Ns, Ks, K)
+            if _inside_storage(cells):
+                reason = _OVERLAP if _output_meets_operand(cells, 2) else None
+            else:
+                Ns, Ks = N, K
+                reason = _gemv_access_refusal(tensors, N, K)
+        elif memo is None:
+            reason = _gemv_access_refusal(tensors, N, K)
+        else:
+            from triton_msl.backend._launch_memo import quant_gemv_key
 
-        if (Ns, Ks) != (N, K) and not _inside_storage(_cells(Ns, Ks)):
-            Ns, Ks = N, K  # undefined as written: the clipped template
-        if (Ns, Ks) == (N, K) and not _inside_storage(_cells(N, K)):
-            return _decline(decline, _OUTSIDE)
-        # OUTPUT ALIAS: see _operand_overlap. The template stores while other tiles load.
-        if _output_meets_operand(_cells(Ns, Ks), 2):
-            return _decline(decline, _OVERLAP)
+            inputs = tensors, N, K
+            reason = memo.recall(quant_gemv_key(*inputs), _gemv_access_refusal, None, quant_gemv_key, inputs)
+        if reason is not None:
+            return _decline(decline, reason)
 
         if Ks != K:
             # K is the weight row stride of make_int8_gemv as well as its extent: a rounded
@@ -811,7 +834,7 @@ def _dispatch_gemv(
             scalar_msl = descriptor[12] if len(descriptor) > 12 else None
             if scalar_msl is None or rt.is_unsupported(scalar_msl):
                 return _decline(decline, _NO_SCALAR)
-            buffers = [kargs[in_idx], kargs[w_idx], kargs[out_idx], kargs[scale_idx], kargs[zero_idx]]
+            buffers = list(tensors)
             buffers += [1, Ns, Ks, 0, 1, 1, K, 0, 1, 0, 1, 0, 1]
             try:
                 return _launch_scalar(
@@ -824,15 +847,7 @@ def _dispatch_gemv(
         group = 256
         threads = ((Ns * 32 + group - 1) // group) * group  # pad up; kernel guards n >= N
         # Buffer order the kernel declares: (input, weight, output, scales, zeros, K, N).
-        buffers = [
-            kargs[in_idx],
-            kargs[w_idx],
-            kargs[out_idx],
-            kargs[scale_idx],
-            kargs[zero_idx],
-            K,
-            Ns,
-        ]
+        buffers = [*tensors, K, Ns]
         lib = rt.get_library(gemv_msl)
         _submission.begin()
         rt.dispatch(lib, "int8_gemv", buffers, threads=threads, group_size=group)
@@ -842,6 +857,10 @@ def _dispatch_gemv(
 
     except Exception as _error:
         _submission.reraise_if_attempted(_error)
+        from triton_msl.backend._launch_memo import LaunchMemoDisagreement
+
+        if isinstance(_error, LaunchMemoDisagreement):
+            raise
         try:
             rt.mark_unsupported(gemv_msl)
         except Exception as _error:

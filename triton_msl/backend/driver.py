@@ -1156,6 +1156,7 @@ class MetalLauncher:
         self._matmul_memo = LaunchMemo(self.kernel_name, "matmul_storage")
         self._overlap_memo = LaunchMemo(self.kernel_name, "matmul_overlap")
         self._dot_storage_memo = LaunchMemo(self.kernel_name, "dot_storage")
+        self._quant_gemv_memo = LaunchMemo(self.kernel_name, "quant_gemv_access")
         # What the access-plan storage proof (see _lane_order.verdict) said of the LAST
         # launch through this launcher, and the verdict of each remembered launch:
         #   ("proved", ())                         every access shown inside its storage
@@ -1597,6 +1598,7 @@ class MetalLauncher:
                             launch_metadata=launch_metadata,
                             submission_state=_submission,
                             decline=_quant_declined,
+                            memo=getattr(self, "_quant_gemv_memo", None) if _memo_free else None,
                         ):
                             return
 

@@ -166,6 +166,29 @@ def overlap_key(arguments, scalar_indices):
     return scalars + facts
 
 
+def quant_gemv_key(tensors, n, k):
+    """Bounds and overlap inputs, in the replacement's input/weight/output/scale/zero order.
+
+    For whole-block launches N and K determine the accessed index for each
+    role. The checks address storage.data_ptr() plus the view offset in bytes.
+    They never read the tensor's live data_ptr(). Keep the element width too:
+    overlap rounds each role's byte count to a whole number of view elements.
+    """
+    if not ENABLED:
+        return None
+    parts = [n, k]
+    try:
+        allowed = _tensor_types()
+        for tensor in tensors:
+            if type(tensor) not in allowed or not tensor.is_mps:
+                return None
+            storage = tensor.untyped_storage()
+            parts.append((storage.data_ptr(), storage.nbytes(), tensor.storage_offset(), tensor.element_size()))
+    except Exception:
+        return None
+    return tuple(parts)
+
+
 def lane_order_key(arguments, grid):
     """Every value the lane-order check can read of this launch, or None to take the check.
 
