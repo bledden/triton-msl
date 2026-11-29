@@ -25,7 +25,9 @@ import torch
 from tests.test_fa_tail_semantics import _executed_source, executed  # noqa: F401
 from triton_msl.errors import MetalNonRecoverableError
 
-pytestmark = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs the Metal device")
+if not torch.backends.mps.is_available():
+    # Before the imports below: the kernels they name exist only where the Metal device does.
+    pytest.skip("needs the Metal device", allow_module_level=True)
 
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
