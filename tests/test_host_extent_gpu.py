@@ -2,7 +2,13 @@
 
 import ctypes
 import gc
+import hashlib
+import json
 import mmap
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +54,22 @@ def allocator_probe(tmp_path_factory):
     retained = os.environ.get("TRITON_MSL_EXTENT_PROBE_EVIDENCE")
     evidence = Path(retained) if retained else tmp_path_factory.mktemp("extent-probe") / "build"
     return support["load_probe"](Path(__file__).with_name("host_extent_allocator_probe.c"), evidence)
+
+
+def admitted_backing(probe):
+    """A page-aligned default-zone owner; never override the real extent decision."""
+    old = probe.install()
+    try:
+        array = np.empty(1048864, dtype=np.float32)
+    finally:
+        probe.restore(old)
+    assert np._core.multiarray.get_handler_name(array) == "extent_custom_default_backing"
+    array.fill(-12345.5)
+    backing = torch.from_numpy(array)
+    size, reason = contract._validation_native.host_extent(array.ctypes.data, array.nbytes)
+    assert reason == "admitted", (size, reason)
+    assert size >= array.nbytes
+    return backing, backing[16:-16]
 
 
 def data(n=1048579):
@@ -147,15 +169,42 @@ def test_mixed_foreign_or_interior_keeps_only_its_mirror(monkeypatch, kind):
     assert [row["route"] for row in extent.last_launch()] == ["mirror", *routes]
 
 
-_SPLIT_STORAGES = []
+def split_identity():
+    paths = [Path(__file__), Path(driver.__file__), Path(contract.__file__), Path(contract._validation_native.__file__)]
+    return {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
 
 def test_a_storage_in_two_vm_map_entries_is_mirrored_whole(monkeypatch):
-    """The helper vouches for a storage only inside one VM map entry; a split one is copied."""
+    """Keep persistent VM splits in a child with authenticated code and proof of execution."""
+    identity = split_identity()
+    if os.environ.get("TRITON_MSL_SPLIT_EXTENT_CHILD") != "1":
+        with tempfile.TemporaryDirectory(prefix="split-extent-") as temporary:
+            proof = Path(temporary) / "proof.json"
+            env = dict(
+                os.environ,
+                TRITON_MSL_SPLIT_EXTENT_CHILD="1",
+                TRITON_MSL_SPLIT_IDENTITY=json.dumps(identity),
+                TRITON_MSL_SPLIT_PROOF=str(proof),
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    f"{__file__}::test_a_storage_in_two_vm_map_entries_is_mirrored_whole",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert proof.is_file(), "child did not complete the split assertions: " + result.stdout + result.stderr
+            assert json.loads(proof.read_text()) == identity
+        return
+    assert identity == json.loads(os.environ["TRITON_MSL_SPLIT_IDENTITY"])
     x, y, backing, out, n = data()
-    # Kept for the life of the process: the split outlives the restore below, and the allocator
-    # would hand the freed block, still in two entries, to a later test's tensor.
-    _SPLIT_STORAGES.append(backing)
     storage = backing.untyped_storage()
     libc = ctypes.CDLL(None, use_errno=True)
     libc.minherit.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -168,33 +217,27 @@ def test_a_storage_in_two_vm_map_entries_is_mirrored_whole(monkeypatch):
         owed, routes = owed_copies((x, False), (y, False))
         copies = count_call(lambda: launch_checked(x, y, backing, out, n), monkeypatch)
     finally:
-        libc.minherit(storage.data_ptr(), 159 * 16384, copy)
+        assert libc.minherit(storage.data_ptr(), 159 * 16384, copy) == 0, ctypes.get_errno()
     assert copies == [*owed, storage.nbytes(), storage.nbytes()]
     rows = extent.last_launch()
     assert [row["route"] for row in rows] == [*routes, "mirror"]
     assert rows[2]["reason"] == "vm_region" and rows[2]["borrow_nbytes"] == 0
+    Path(os.environ["TRITON_MSL_SPLIT_PROOF"]).write_text(json.dumps(identity))
 
 
 def test_delegating_custom_handler_gpu_tail_and_lifetime(monkeypatch, allocator_probe):
     probe = allocator_probe
     before = probe.stats()
-    old = probe.install()
-    try:
-        array = np.empty(1048864, dtype=np.float32)
-    finally:
-        probe.restore(old)
-    assert np._core.multiarray.get_handler_name(array) == "extent_custom_default_backing"
-    array.fill(-12345.5)
-    pointer, size = array.ctypes.data, array.nbytes
+    backing, out = admitted_backing(probe)
+    pointer, size = backing.data_ptr(), backing.untyped_storage().nbytes()
     tail = ctypes.string_at(pointer + size, 128)
-    backing = torch.from_numpy(array)
-    out = backing[16:-16]
-    del array
     gc.collect()
     assert probe.stats()["frees"] == before["frees"]
     x, y, _, _, n = data()
     launch_checked(x, y, backing, out, n)
-    assert count_call(lambda backing=backing, out=out: launch_checked(x, y, backing, out, n), monkeypatch) == []
+    owed, routes = owed_copies((x, False), (y, False))
+    assert count_call(lambda backing=backing, out=out: launch_checked(x, y, backing, out, n), monkeypatch) == owed
+    assert [row["route"] for row in extent.last_launch()] == [*routes, "borrow"]
     assert ctypes.string_at(pointer + size, 128) == tail == bytes([0xA7]) * 128
     assert extent.last_launch()[2]["route"] == "borrow"
     del backing, out
@@ -205,16 +248,18 @@ def test_delegating_custom_handler_gpu_tail_and_lifetime(monkeypatch, allocator_
     assert after["bad_tails"] == before["bad_tails"]
 
 
-def test_borrow_preserves_exact_alias_and_two_output_order():
-    x, y, backing, out, n = data()
+def test_borrow_preserves_exact_alias_and_two_output_order(allocator_probe):
+    _, y, _, _, n = data()
+    backing, out = admitted_backing(allocator_probe)
     out[:n] = 2
     add[(triton.cdiv(n, 256),)](out, y, out, n, BLOCK=256)
     assert torch.equal(out[:n], torch.full((n,), 7.0))
-    assert any(row["members"] == (0, 2) for row in extent.last_launch())
+    assert any(row["members"] == (0, 2) and row["route"] == "borrow" for row in extent.last_launch())
     two_outputs[(triton.cdiv(n, 256),)](out, out.view_as(out), n, BLOCK=256)
     assert torch.equal(out[:n], torch.full((n,), 3.0))
     assert backing[:16].eq(-12345.5).all() and backing[16 + n :].eq(-12345.5).all()
     assert extent.last_launch()[0]["route"] == "borrow"
+    assert extent.last_launch()[0]["members"] == (0, 1)
 
 
 def test_fresh_owner_replacement_and_resize():
@@ -255,8 +300,10 @@ def test_changed_owner_refuses_before_copy_or_dispatch(monkeypatch, mutation):
     assert extent.last_launch()[0]["route"] == "refuse"
 
 
-def test_borrow_allocation_failure_propagates_before_dispatch(monkeypatch):
-    values = data()
+def test_borrow_allocation_failure_propagates_before_dispatch(monkeypatch, allocator_probe):
+    x, y, _, _, n = data()
+    backing, out = admitted_backing(allocator_probe)
+    values = x, y, backing, out, n
     launch_checked(*values)
     failure = MemoryError("extent wrapper allocation failed")
 
@@ -307,10 +354,10 @@ def guarded_store(O, valid):
     tl.store(O + tl.arange(0, 8), 23.0)
 
 
-def test_borrowed_output_assertion_failure_then_success():
+def test_borrowed_output_assertion_failure_then_success(allocator_probe):
     from triton_msl.errors import MetalDeviceAssertionError
 
-    _, _, backing, out, _ = data()
+    backing, out = admitted_backing(allocator_probe)
     before = backing.numpy().tobytes()
     with pytest.raises(MetalDeviceAssertionError, match="borrow guard"):
         guarded_store[(1,)](out, 0, debug=True)
