@@ -139,7 +139,7 @@
           "scope": "Historical 0.3.0 documentation; not newly reproduced and not current 0.4 evidence."
         }
       },
-      "next_experiment": "Current actual-installed correctness passes (g1-installed-continuity-20261031); fixed paired comparison against intact September24 payload complete (g1-remaining-matched-warm-20261031), all modes unresolved. Retain all samples and existing host composition gains/costs. No unchanged rerun to seek a pass; next performance step must test a causal shared-host change. Independent review/current contract receipt still required."
+      "next_experiment": "November 28 local installed 0.4.0 successor vs frozen hosted be3bb59: paired enqueue saving 8.178 us (8/8 blocks), median paired synchronized saving 6.446%. A separate descriptive run vs released 0.3.0 found the successor slower by 3.031 us synchronized. Focused int8 GEMV only. Revalidate the selected change on the next hosted wheels before a source-bound receipt. Evidence: /Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-quant-gemv-20261128."
     },
     {
       "id": "warm/native/fa512_f4_causal0",
@@ -427,7 +427,7 @@
           "scope": "Historical 0.3.0 documentation; not newly reproduced and not current 0.4 evidence."
         }
       },
-      "next_experiment": "Current actual-installed correctness passes (g1-installed-continuity-20261031); fixed paired comparison against intact September24 payload complete (g1-remaining-matched-warm-20261031), all modes unresolved. Retain all samples and existing host composition gains/costs. No unchanged rerun to seek a pass; next performance step must test a causal shared-host change. Independent review/current contract receipt still required."
+      "next_experiment": "November 28 local installed 0.4.0 successor vs frozen hosted be3bb59: paired enqueue saving 7.021 us (8/8 blocks), median paired synchronized saving 3.467%. A separate descriptive run vs released 0.3.0 found the successor slower by 6.625 us synchronized. Focused int8 GEMV only. Revalidate the selected change on the next hosted wheels before a source-bound receipt. Evidence: /Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-quant-gemv-20261128."
     },
     {
       "id": "warm/pure/fa512_f4_causal0",
