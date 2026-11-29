@@ -86,14 +86,35 @@ def count_call(call, monkeypatch):
     return copies
 
 
+def owed_copies(*tensors):
+    """The copies a launch owes for default-zone torch storages, by the allocator's own answer.
+
+    A storage the extent helper admits must be borrowed: no copy. The helper may decline one
+    whose pages the kernel reports in more than one VM map entry (``vm_region``), which a long
+    process can produce for a reused block; that storage is mirrored, once in and, for an
+    output, once back. No other reason is expected of a page-aligned default-zone allocation.
+    Each tensor is ``(tensor, is_output)``; returns ``(copy sizes, expected routes)``.
+    """
+    copies, routes = [], []
+    for tensor, is_output in tensors:
+        storage = tensor.untyped_storage()
+        _, reason = contract._validation_native.host_extent(storage.data_ptr(), storage.nbytes())
+        assert reason in ("admitted", "vm_region"), reason
+        routes.append("borrow" if reason == "admitted" else "mirror")
+        if reason != "admitted":
+            copies += [storage.nbytes()] * (2 if is_output else 1)
+    return copies, routes
+
+
 def test_large_actual_borrow_and_fresh_cpu_write(monkeypatch):
     x, y, backing, out, n = data()
     launch_checked(x, y, backing, out, n)
     x[0] = 17
+    owed, routes = owed_copies((x, False), (y, False), (backing, True))
     copies = count_call(lambda: launch_checked(x, y, backing, out, n), monkeypatch)
-    assert copies == []
+    assert copies == owed
     assert len(extent.last_launch()) == 3
-    assert all(row["route"] == "borrow" for row in extent.last_launch())
+    assert [row["route"] for row in extent.last_launch()] == routes
 
 
 def test_small_has_no_extent_query(monkeypatch):
@@ -120,8 +141,38 @@ def test_mixed_foreign_or_interior_keeps_only_its_mirror(monkeypatch, kind):
     array.fill(2)
     x = torch.from_numpy(array)
     launch_checked(x, y, backing, out, n)
-    assert count_call(lambda: launch_checked(x, y, backing, out, n), monkeypatch) == [x.numel() * 4]
+    owed, routes = owed_copies((y, False), (backing, True))
+    assert count_call(lambda: launch_checked(x, y, backing, out, n), monkeypatch) == [x.numel() * 4, *owed]
     assert extent.last_launch()[0]["reason"] == "no_malloc_extent"
+    assert [row["route"] for row in extent.last_launch()] == ["mirror", *routes]
+
+
+_SPLIT_STORAGES = []
+
+
+def test_a_storage_in_two_vm_map_entries_is_mirrored_whole(monkeypatch):
+    """The helper vouches for a storage only inside one VM map entry; a split one is copied."""
+    x, y, backing, out, n = data()
+    # Kept for the life of the process: the split outlives the restore below, and the allocator
+    # would hand the freed block, still in two entries, to a later test's tensor.
+    _SPLIT_STORAGES.append(backing)
+    storage = backing.untyped_storage()
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.minherit.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    share, copy = 0, 1  # VM_INHERIT_SHARE, VM_INHERIT_COPY (the default)
+    # Changing the inheritance of a prefix clips the map entry there; nothing else changes.
+    assert libc.minherit(storage.data_ptr(), 159 * 16384, share) == 0, ctypes.get_errno()
+    try:
+        assert contract._validation_native.host_extent(storage.data_ptr(), storage.nbytes()) == (0, "vm_region")
+        launch_checked(x, y, backing, out, n)
+        owed, routes = owed_copies((x, False), (y, False))
+        copies = count_call(lambda: launch_checked(x, y, backing, out, n), monkeypatch)
+    finally:
+        libc.minherit(storage.data_ptr(), 159 * 16384, copy)
+    assert copies == [*owed, storage.nbytes(), storage.nbytes()]
+    rows = extent.last_launch()
+    assert [row["route"] for row in rows] == [*routes, "mirror"]
+    assert rows[2]["reason"] == "vm_region" and rows[2]["borrow_nbytes"] == 0
 
 
 def test_delegating_custom_handler_gpu_tail_and_lifetime(monkeypatch, allocator_probe):
