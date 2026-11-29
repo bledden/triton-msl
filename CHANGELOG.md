@@ -164,12 +164,13 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   multiply and add and where it flushes a subnormal result to zero (both are
   the device's arithmetic, as on every other route, and neither is IEEE's
   sequential sum of rounded products). The constants are the ones Triton's IR
-  holds: Triton 3.7.0 builds a bfloat16 constant from the number printed to
-  six decimal places before any backend sees it (fixed upstream after 3.7.0,
-  triton-lang/triton#12103), so one below `5e-7` is 0.0 and a small one can be
-  far from the value the program names (`1.26e-5` arrives as about
-  `1.29938e-5`); this holds for every bfloat16 constant in a kernel, not only
-  a dot's. The stored
+  holds: Triton 3.7.0 builds scalar bfloat16 literals on its `get_bf16` path
+  from the number printed to six decimal places before any backend sees it
+  (fixed upstream after 3.7.0, triton-lang/triton#12103), so one with magnitude
+  below `5e-7` is 0.0 and a small one can be far from the value the program
+  names (`1.26e-5` arrives as about
+  `1.29938e-5`); this applies to scalar literals using that path, including
+  a dot's operands. The stored
   value is then the dot of the IR's constants, not of the named ones. A
   constant dot with an accumulator that is not a constant zero, an integer or
   float64 one, or an operand that is not one number is refused at compile. The
