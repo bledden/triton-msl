@@ -888,7 +888,8 @@ class _ControlFlowMixin:
                     break
 
             for i, rid in enumerate(result_ids):
-                var_name = f"ifr_{abs(rid)}_{i}"
+                # Numbered like every other variable: the value id is an address of this process.
+                var_name = self._next_var("ifr")
                 result_vars.append((rid, var_name))
                 yt = yield_types[i] if i < len(yield_types) else "fp32"
                 if i in pointer_results:
