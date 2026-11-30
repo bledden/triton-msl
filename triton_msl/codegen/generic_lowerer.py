@@ -461,7 +461,9 @@ class GenericLowerer(
     def _argument_names(self):
         names = getattr(self, "_argument_name_set", None)
         if names is None:
-            names = self._argument_name_set = frozenset(arg.name for arg in self.graph.args)
+            # A lowerer built without a graph (a unit test of one helper) has no arguments.
+            graph = getattr(self, "graph", None)
+            names = self._argument_name_set = frozenset(arg.name for arg in getattr(graph, "args", None) or ())
         return names
 
     def _next_number(self) -> int:
