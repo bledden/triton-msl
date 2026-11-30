@@ -887,9 +887,12 @@ class _ControlFlowMixin:
                         yield_types.append(yt)
                     break
 
+            argument_names = {arg.name for arg in self.graph.args}
             for i, rid in enumerate(result_ids):
-                # Numbered like every other variable: the value id is an address of this process.
+                # Preserve the numbering of later temporaries when an argument owns this name.
                 var_name = self._next_var("ifr")
+                while var_name in argument_names:
+                    var_name += "_"
                 result_vars.append((rid, var_name))
                 yt = yield_types[i] if i < len(yield_types) else "fp32"
                 if i in pointer_results:

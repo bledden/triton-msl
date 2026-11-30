@@ -6,6 +6,14 @@ Compatibility and safety update. It runs on the Xcode 27 toolchain, which the
 published 0.3.0 refuses, and fixes defects found in 0.3.0. No general speedup is
 claimed. The user guide is `docs/releases/0.4.0.md`.
 
+- Restore dense uniform signed int8 constant dots with a zero accumulator, an
+  int32-representable exact sum and an int32 store. Compute the uniform sum in
+  integer arithmetic; retain refusal for other integer types, overflow, casts to
+  other store types, masked or non-dense stores and nonzero accumulators.
+- Require a constant-dot template to contain only the proved address/value/store
+  operations. Integer and floating constant dots accompanied by atomics, device
+  prints or runtime control flow now refuse instead of discarding those effects.
+
 ### Matmul source domains
 
 - Derive ordinary and direct-entry row/column clipping from source masks rather
@@ -174,8 +182,7 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   value is then the dot of the IR's constants, not of the named ones. A
   constant dot with an accumulator that is not a constant zero, an integer or
   float64 one, or an operand that is not one number is refused at compile. The
-  integer refusal loses a form that computed correctly before (an int8
-  constant dot was exact); the float64 one was computed in float32. A called
+  bounded signed int8 form is restored above; the float64 one was computed in float32. A called
   function also printed a float32 NaN constant as its integer pattern and now
   stores the NaN.
 - Hand every finite float constant to the lowering as the value it has in its

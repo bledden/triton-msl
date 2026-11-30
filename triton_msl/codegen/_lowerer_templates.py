@@ -4186,6 +4186,14 @@ class _TemplateMixin:
         # the dense cells). The output is the pointer the store addresses, not the last
         # pointer argument.
         c_ptr = self._constant_dot_dense_store(M, N)
+        if c_ptr == "program":
+            from triton_msl.errors import MetalNonRecoverableError
+
+            raise MetalNonRecoverableError(
+                "dot of two constant tiles: the whole-program template cannot preserve an additional "
+                "operation or control-flow region; refusing (correct-or-refuse).",
+                op_name="tt.dot",
+            )
         if c_ptr == "rounding":
             from triton_msl.errors import MetalNonRecoverableError
 
@@ -4204,6 +4212,13 @@ class _TemplateMixin:
                 "every program, and this kernel's store is masked, tiled by program_id, strided or padded, "
                 "or is not one plain store through a pointer argument. Refusing (correct-or-refuse). Store "
                 "the constant product with a plain elementwise kernel.",
+                op_name="tt.dot",
+            )
+        if dot_elem_type == "i32" and c_ptr.elem_type != "i32":
+            from triton_msl.errors import MetalNonRecoverableError
+
+            raise MetalNonRecoverableError(
+                "dot of two constant tiles: signed int8 restoration requires an int32 store; refusing",
                 op_name="tt.dot",
             )
         c_msl_type = triton_type_to_msl(c_ptr.elem_type)
@@ -4232,16 +4247,24 @@ class _TemplateMixin:
         lines.append(f"    for (uint _e = lid; _e < {total}u; _e += {block_size}u) {{")
         lines.append(f"        uint _i = _e / {N}u;")
         lines.append(f"        uint _j = _e % {N}u;")
-        lines.append(f"        volatile float _a = {float_bits(const_a)};")
-        lines.append(f"        volatile float _b = {float_bits(const_b)};")
-        lines.append("        float _dot_sum = 0.0f;")
-        lines.append(f"        for (uint _dk = 0; _dk < {K}u; _dk++) {{")
-        lines.append("            _dot_sum += _a * _b;")
-        lines.append("        }")
-        if dot_elem_type in NARROW:
-            lines.append(f"        float _sum = static_cast<float>(static_cast<{NARROW[dot_elem_type]}>(_dot_sum));")
+        if dot_elem_type == "i32":
+            # Uniform signed int8 operands and an int32-representable sum admit
+            # exact folding in Python's integer domain, independent of float math.
+            value = const_a * const_b * K
+            lines.append(f"        int _sum = as_type<int>({value & 0xFFFFFFFF}u);")
         else:
-            lines.append("        float _sum = _dot_sum;")
+            lines.append(f"        volatile float _a = {float_bits(const_a)};")
+            lines.append(f"        volatile float _b = {float_bits(const_b)};")
+            lines.append("        float _dot_sum = 0.0f;")
+            lines.append(f"        for (uint _dk = 0; _dk < {K}u; _dk++) {{")
+            lines.append("            _dot_sum += _a * _b;")
+            lines.append("        }")
+            if dot_elem_type in NARROW:
+                lines.append(
+                    f"        float _sum = static_cast<float>(static_cast<{NARROW[dot_elem_type]}>(_dot_sum));"
+                )
+            else:
+                lines.append("        float _sum = _dot_sum;")
         lines.append(f"        {source_bindings[c_ptr.name]}[_i * {N}u + _j] = ({c_msl_type})_sum;")
         lines.append(f"    }}")
         lines.append("}")
@@ -4254,20 +4277,36 @@ class _TemplateMixin:
         Evaluates the store address over the tile from the operations that build it. It
         must be ``C + i * cols + j`` for ``i`` in ``[0, rows)`` and ``j`` in ``[0, cols)``,
         from compile-time values only, with no mask. Returns None for anything else, and
-        ``"rounding"`` for a store path whose cast names a rounding mode the template
-        does not have.
+        ``"rounding"`` for an unsupported store rounding mode, or ``"program"``
+        for an operation/control-flow region the whole-program template cannot preserve.
         """
         import numpy as np
 
-        ops = {}
+        # This replaces the whole program, so proving its store alone is not
+        # enough: every discarded operation must be known pure bookkeeping.
+        # Regions may predicate the store or repeat effects; neither is this tile.
+        allowed = {
+            "arith.constant",
+            "tt.make_range",
+            "tt.expand_dims",
+            "tt.splat",
+            "tt.broadcast",
+            "ttg.convert_layout",
+            "arith.extsi",
+            "arith.addi",
+            "arith.muli",
+            "tt.addptr",
+            "tt.dot",
+            "arith.truncf",
+            "arith.extf",
+            "tt.fp_to_fp",
+            "tt.store",
+            "tt.return",
+        }
+        if any(op.op not in allowed or op.region_ops or op.else_ops for op in self.graph.ops):
+            return "program"
 
-        def collect(found):
-            for op in found:
-                ops[op.id] = op
-                collect(op.region_ops or ())
-                collect(op.else_ops or ())
-
-        collect(self.graph.ops)
+        ops = {op.id: op for op in self.graph.ops}
         stores = [op for op in ops.values() if op.op == "tt.store"]
         dots = [op for op in ops.values() if op.op == "tt.dot"]
         if len(stores) != 1 or len(dots) != 1 or len(stores[0].operand_ids or []) != 2:

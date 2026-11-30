@@ -457,6 +457,8 @@ def _loaded_product(A, B, C, SA, SB, SC, BM: tl.constexpr, BN: tl.constexpr, BK:
 
 _INF = float("inf")
 _KINDS = {
+    "i8": (torch.int8, tl.int8, "*i8"),
+    "i32": (torch.int32, tl.int32, "*i32"),
     "fp32": (torch.float32, tl.float32, "*fp32"),
     "fp16": (torch.float16, tl.float16, "*fp16"),
     "bf16": (torch.bfloat16, tl.bfloat16, "*bf16"),
@@ -632,3 +634,108 @@ def test_a_narrow_constant_dot_into_float32_stores_what_the_generic_route_stores
     )
     for operand, value in zip(operands, (a, b)):
         assert (operand.float().cpu().numpy() == np.float32(operand[0].float().item())).all() or np.isinf(value)
+
+
+# Signed int8 constant dots retain their exact integer domain. The oracle uses
+# Python integers; no floating-point rounding defect is claimed for these cases.
+_INTEGER_PRODUCTS = [(3, 2, 32), (1, 1, 32), (-128, 127, 32), (-127, -127, 2048), (127, 127, 4096)]
+
+
+@pytest.mark.parametrize("a,b,k", _INTEGER_PRODUCTS)
+def test_signed_int8_constant_dot_lowering(a, b, k):
+    msl = _lower_typed(_constant_product, "i8", dict(BM=16, BN=16, BK=k, AV=a, BV=b, DT=tl.int8), output="i32")
+    assert f"int _sum = as_type<int>({(a * b * k) & 0xFFFFFFFF}u);" in msl
+    assert "volatile float _a" not in msl
+
+
+@requires_gpu
+@pytest.mark.parametrize("compile_shader", ["1", "0"])
+@pytest.mark.parametrize("a,b,k", _INTEGER_PRODUCTS)
+def test_signed_int8_constant_dot_exact_oracle(a, b, k, compile_shader, monkeypatch):
+    monkeypatch.setenv("TRITON_MSL_COMPILE_SHADER", compile_shader)
+    from triton_msl.backend.compile_shader_runtime import CompileShaderRuntime
+
+    dispatched = []
+    original_dispatch = CompileShaderRuntime.dispatch
+
+    def record_dispatch(self, *args, **kwargs):
+        dispatched.append(True)
+        return original_dispatch(self, *args, **kwargs)
+
+    monkeypatch.setattr(CompileShaderRuntime, "dispatch", record_dispatch)
+    output = torch.full((768,), -7654321, dtype=torch.int32, device="mps")
+    _constant_product[(1,)](output[256:512], BM=16, BN=16, BK=k, AV=a, BV=b, DT=tl.int8)
+    torch.mps.synchronize()
+    # Scalar arbitrary-precision multiply and modular conversion are independent
+    # of generated code, template arithmetic and the loaded-dot implementation.
+    expected = ((sum(a * b for _ in range(k)) + 2**31) % 2**32) - 2**31
+    want = np.full(768, -7654321, dtype=np.int32)
+    want[256:512] = expected
+    np.testing.assert_array_equal(output.cpu().numpy(), want)
+    assert len(dispatched) == (1 if compile_shader == "1" else 0)
+
+
+@pytest.mark.parametrize("output", ["i8", "fp16", "fp32"])
+def test_signed_int8_constant_dot_other_store_types_refuse(output):
+    with pytest.raises(MetalNonRecoverableError):
+        _lower_typed(_constant_product, "i8", dict(BM=16, BN=16, BK=32, AV=-128, BV=127, DT=tl.int8), output=output)
+
+
+def test_uint8_constant_dot_frontend_refuses():
+    from triton.compiler.errors import CompilationError
+
+    with pytest.raises(CompilationError, match="int8"):
+        _lower_typed(_constant_product, "i8", dict(BM=16, BN=16, BK=32, AV=255, BV=128, DT=tl.uint8), output="i32")
+
+
+@triton.jit
+def _conditional_integer_constant_product(C, flag, LOOP: tl.constexpr):
+    rm = tl.arange(0, 16)
+    rn = tl.arange(0, 16)
+    value = tl.dot(tl.full((16, 32), -128, tl.int8), tl.full((32, 16), 127, tl.int8))
+    if LOOP:
+        for _ in range(flag):
+            tl.store(C + rm[:, None] * 16 + rn[None, :], value)
+    else:
+        if flag:
+            tl.store(C + rm[:, None] * 16 + rn[None, :], value)
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_signed_int8_constant_dot_conditional_store_refuses(loop):
+    with pytest.raises(MetalNonRecoverableError):
+        _lower_typed(_conditional_integer_constant_product, "i32", dict(LOOP=loop))
+
+
+@triton.jit
+def _constant_product_with_effect(C, flag, DT: tl.constexpr, PRINT: tl.constexpr):
+    rm = tl.arange(0, 16)
+    rn = tl.arange(0, 16)
+    value = tl.dot(tl.full((16, 32), 3, DT), tl.full((32, 16), 2, DT))
+    if PRINT:
+        tl.device_print("flag", flag)
+    else:
+        tl.atomic_add(C + 256, flag)
+    tl.store(C + rm[:, None] * 16 + rn[None, :], value)
+
+
+@pytest.mark.parametrize("kind,dt", [("i32", tl.int8), ("fp32", tl.float32)])
+@pytest.mark.parametrize("printing", [False, True])
+def test_constant_dot_other_observable_effects_refuse(kind, dt, printing):
+    with pytest.raises(MetalNonRecoverableError, match="whole-program template"):
+        _lower_typed(_constant_product_with_effect, kind, dict(DT=dt, PRINT=printing))
+
+
+@triton.jit
+def _nonuniform_integer_product(C):
+    rm = tl.arange(0, 16)
+    rn = tl.arange(0, 16)
+    rk = tl.arange(0, 32)
+    a = tl.broadcast_to(tl.where(rk[None, :] == 0, -128, 127).to(tl.int8), (16, 32))
+    value = tl.dot(a, tl.full((32, 16), 2, tl.int8))
+    tl.store(C + rm[:, None] * 16 + rn[None, :], value)
+
+
+def test_nonuniform_integer_dot_is_not_a_uniform_constant():
+    with pytest.raises(MetalNonRecoverableError):
+        _lower_typed(_nonuniform_integer_product, "i32", {})

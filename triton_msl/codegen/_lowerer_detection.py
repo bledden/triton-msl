@@ -5687,7 +5687,7 @@ class _DetectionMixin:
 
         def _refuse(why):
             raise MetalNonRecoverableError(
-                f"dot of two constant tiles: {why}. The template computes the sum of one float product per k "
+                f"dot of two constant tiles: {why}. The template computes a homogeneous floating-point or signed int8 dot "
                 "from a zero accumulator and has no other form. Refusing (correct-or-refuse). Store the "
                 "constant product with a plain elementwise kernel.",
                 op_name="tt.dot",
@@ -5707,21 +5707,33 @@ class _DetectionMixin:
                 return None
             # The walker gives a finite float constant as the number it holds in its own
             # type and one that is not finite as the type's bit pattern. Anything else
-            # here (a tile that is not one number, an integer dot, a float64 one) is
+            # here (a tile that is not one number or an unsupported type) is
             # not this template's program, and no other route takes a dot of two
             # constants: refuse it by name.
             from triton_msl.codegen._narrow_float import constant_in_type
 
-            for operand in (a_op, b_op):
-                if operand.elem_type not in ("f32", "f16", "bf16") or type(operand.attrs.get("value")) not in (
-                    int,
-                    float,
-                ):
-                    _refuse("an operand is not one float32, float16 or bfloat16 number")
-            if ssa.elem_type not in ("f32", "f16", "bf16"):
-                _refuse(f"the result type {ssa.elem_type} is not float32, float16 or bfloat16")
-            const_a = constant_in_type(a_op.attrs["value"], a_op.elem_type)
-            const_b = constant_in_type(b_op.attrs["value"], b_op.elem_type)
+            integer = (
+                a_op.elem_type == b_op.elem_type == "i8"
+                and ssa.elem_type == "i32"
+                and all(type(op.attrs.get("value")) is int for op in (a_op, b_op))
+            )
+            if integer:
+                if any(op.region_ops or op.else_ops for op in self.graph.ops):
+                    _refuse("signed int8 restoration requires unconditional top-level operations")
+                # Triton admits signed int8 dot operands; its frontend rejects uint8.
+                # Decode the signless constant as its signed int8 bit pattern.
+                const_a, const_b = (((op.attrs["value"] & 255) ^ 128) - 128 for op in (a_op, b_op))
+            else:
+                for operand in (a_op, b_op):
+                    if operand.elem_type not in ("f32", "f16", "bf16") or type(operand.attrs.get("value")) not in (
+                        int,
+                        float,
+                    ):
+                        _refuse("an operand is not one float32, float16, bfloat16 or signed int8 number")
+                if ssa.elem_type not in ("f32", "f16", "bf16"):
+                    _refuse(f"the result type {ssa.elem_type} is not float32, float16 or bfloat16")
+                const_a = constant_in_type(a_op.attrs["value"], a_op.elem_type)
+                const_b = constant_in_type(b_op.attrs["value"], b_op.elem_type)
             if len(ssa.operand_ids) >= 3:
                 # The accumulator: a constant zero, through the wrappers that change no value.
                 acc = op_by_id.get(ssa.operand_ids[2])
@@ -5742,6 +5754,8 @@ class _DetectionMixin:
             N = dot_shape[1] if len(dot_shape) >= 2 else 32
             a_shape = _extract_shape(a_op.type_str)
             K = a_shape[1] if len(a_shape) >= 2 else 32
+            if integer and not -(2**31) <= const_a * const_b * K < 2**31:
+                _refuse("the signed int8 sum is outside int32")
             return (const_a, const_b, M, N, K, ssa.elem_type)
         return None
 

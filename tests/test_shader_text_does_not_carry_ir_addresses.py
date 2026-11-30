@@ -36,7 +36,18 @@ def _if_yields_a_pointer(X, Y, OUT, flag):
     tl.store(X + tl.arange(0, 8), tl.load(base + tl.arange(0, 8)))
 
 
+@triton.jit
+def _if_with_numbered_output(COND, ifr_6):
+    condition = tl.load(COND)
+    value = 1
+    if condition > 0:
+        for _ in range(10):
+            value += 3
+    tl.store(ifr_6, value)
+
+
 SIGNATURES = {
+    _if_with_numbered_output: {"COND": "*i32", "ifr_6": "*i32"},
     _if_yields_an_integer: {"COND": "*i32", "OUT": "*i32"},
     _if_yields_a_pointer: {"X": "*fp32", "Y": "*fp32", "OUT": "*i32", "flag": "i32"},
 }
@@ -78,3 +89,12 @@ def test_no_identifier_of_either_shader_is_address_sized():
     for kernel in SIGNATURES:
         text, _ = _shader(kernel)
         assert not re.findall(r"_\d{7,}", text)
+
+
+def test_numbered_if_result_cannot_shadow_the_output_argument():
+    first, second = _lowered_twice(_if_with_numbered_output)
+    assert first == second
+    result = re.search(r"^\s*int (ifr_\w+);$", first, re.MULTILINE)
+    assert result is not None
+    assert result[1] != "ifr_6"
+    assert f"ifr_6[0] = {result[1]};" in first
