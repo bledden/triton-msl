@@ -141,8 +141,16 @@ def redeclared_parameters(text):
             if "(" in head and not (head and head[0] in _NOT_A_FUNCTION):
                 first = head.index("(")
                 last = _matching(head, first, "(", ")")
-                names = set(_parameters(head[first + 1 : last]))
+                parameters = _parameters(head[first + 1 : last])
+                names = set(parameters)
                 name = head[first - 1] if first and _is_ident(head[first - 1]) else "?"
+                # A source parameter may have the same spelling as a Metal builtin
+                # parameter in this signature. Reject it before compiling the text.
+                seen = set()
+                for parameter in parameters:
+                    if parameter in seen:
+                        found.append((name, parameter))
+                    seen.add(parameter)
                 found.extend((name, parameter) for parameter in _declared(tokens[index : close + 1], names))
             index = close
             statement = index + 1
@@ -169,7 +177,7 @@ def refuse_redeclared_parameters(text):
 
         function, name = found[0]
         raise MetalNonRecoverableError(
-            f"the shader function {function!r} declares a variable named like its argument {name!r}, "
+            f"the shader function {function!r} redeclares its argument {name!r}, "
             f"which would replace the argument {name!r} wherever the name is read after it. Refusing "
             "(correct-or-refuse). Rename the argument.",
             op_name="builtin.module",

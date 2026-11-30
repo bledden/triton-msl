@@ -143,6 +143,13 @@ def test_no_numbered_temporary_takes_an_arguments_name(form, prefix):
         assert redeclared_parameters(text) == []
 
 
+@pytest.mark.parametrize("name", ["pid", "tid", "lid"])
+def test_a_source_argument_cannot_duplicate_a_builtin_parameter(name):
+    kernel, signature = _loop_scales_by_argument(name)
+    with pytest.raises(MetalNonRecoverableError, match=f"argument '{name}'"):
+        _shader(kernel, signature)
+
+
 def test_the_loop_counter_no_longer_replaces_the_argument_it_adds():
     kernel, signature = _loop_adds_argument("k_3")
     text = _shader(kernel, signature)

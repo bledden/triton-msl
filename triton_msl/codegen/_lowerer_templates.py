@@ -3164,7 +3164,6 @@ class _TemplateMixin:
             "tt.fp_to_fp",
             "tt.get_num_programs",
             "tt.get_program_id",
-            "tt.load",
             "tt.make_range",
             "tt.reduce",
             "tt.reduce.return",
@@ -3190,12 +3189,22 @@ class _TemplateMixin:
         from triton_msl.errors import MetalNonRecoverableError
 
         ops = list(self._addr_op_index().values())
+        # A volatile load is observable even when its result is unused. The fused
+        # tile also changes the number and order of the operand loads it does emit.
+        if any(op.op == "tt.load" and (op.attrs or {}).get("isVolatile") is not False for op in ops):
+            raise MetalNonRecoverableError(
+                f"fused matmul + {form} template requires nonvolatile loads: cannot preserve "
+                "a volatile or unclassified tt.load.",
+                op_name="tt.load",
+            )
         stores = sum(1 for op in ops if op.op == "tt.store")
         foreign = sorted(
             {
                 op.op
                 for op in ops
-                if op.op != "tt.store" and op.op not in self._FUSED_PURE and not op.op.startswith(("arith.", "math."))
+                if op.op not in ("tt.store", "tt.load")
+                and op.op not in self._FUSED_PURE
+                and not op.op.startswith(("arith.", "math."))
             }
         )
         if foreign or stores != 1:

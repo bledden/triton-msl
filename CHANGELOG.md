@@ -15,14 +15,16 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   prints or runtime control flow now refuse instead of discarding those effects.
 
 - Refuse a fused matmul + row softmax or matmul + epilogue kernel that also performs
-  an atomic, a device print, a call, a second store or control flow. The fused
+  an atomic, a device print, a call, a second store or control flow. Volatile
+  loads also refuse, including unused reads and loads feeding the dot. The fused
   template emits the dot, the epilogue and one store, and such an operation was
   compiled away without an error. Move it to a separate kernel.
 - Keep a kernel argument apart from the shader's own variables. An argument named
   like a generated temporary (`k_3`, `r_6`, `mask_4`, ...) could be replaced inside
   a loop or branch by that temporary, so the kernel computed with the wrong value.
   Numbered temporaries now step aside for an argument of the same name, and a
-  shader that would still redeclare an argument is refused at compile.
+  shader that would still redeclare an argument is refused at compile. This
+  includes duplicate names between a source parameter and a Metal builtin.
 - Name the variable of a value-yielding `if` by number. It was named after an
   address of the compiling process, so the same kernel produced different shader
   text and a different source hash on every compile.

@@ -24,7 +24,7 @@ def _softmax(A, B, C, P, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.con
     rm = tl.arange(0, BM)
     rn = tl.arange(0, BN)
     rk = tl.arange(0, BK)
-    a = tl.load(A + rm[:, None] * K + rk[None, :])
+    a = tl.load(A + rm[:, None] * K + rk[None, :], volatile=EFF == 7)
     b = tl.load(B + rk[:, None] * N + rn[None, :])
     x = tl.dot(a, b)
     x = x - tl.max(x, axis=1)[:, None]
@@ -41,6 +41,8 @@ def _softmax(A, B, C, P, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.con
         tl.atomic_cas(P, 0, 1)
     if EFF == 5:
         tl.debug_barrier()
+    if EFF == 6:
+        tl.load(P, volatile=True)
 
 
 @triton.jit
@@ -48,7 +50,7 @@ def _epilogue(A, B, C, P, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.co
     rm = tl.arange(0, BM)
     rn = tl.arange(0, BN)
     rk = tl.arange(0, BK)
-    a = tl.load(A + rm[:, None] * K + rk[None, :])
+    a = tl.load(A + rm[:, None] * K + rk[None, :], volatile=EFF == 7)
     b = tl.load(B + rk[:, None] * N + rn[None, :])
     x = tl.dot(a, b)
     x = tl.maximum(x, 0.0)
@@ -63,6 +65,8 @@ def _epilogue(A, B, C, P, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.co
         tl.atomic_cas(P, 0, 1)
     if EFF == 5:
         tl.debug_barrier()
+    if EFF == 6:
+        tl.load(P, volatile=True)
 
 
 SIGNATURE = {"A": "*fp32", "B": "*fp32", "C": "*fp32", "P": "*i32", "M": "i32", "N": "i32", "K": "i32"}
@@ -107,3 +111,10 @@ def test_an_effect_beside_the_fused_computation_is_kept_or_refused(name, effect)
 def test_the_refusal_names_the_operation(name):
     with pytest.raises(MetalNonRecoverableError, match="tt.atomic_rmw"):
         _shader(KERNELS[name], 1)
+
+
+@pytest.mark.parametrize("name", KERNELS)
+@pytest.mark.parametrize("effect", [6, 7], ids=["unused-volatile-read", "volatile-dot-operand"])
+def test_the_template_preserves_the_source_volatile_load_contract_by_refusing(name, effect):
+    with pytest.raises(MetalNonRecoverableError, match=r"volatile.*tt\.load"):
+        _shader(KERNELS[name], effect)
