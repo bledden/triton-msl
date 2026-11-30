@@ -449,9 +449,29 @@ class GenericLowerer(
         self.env_ptr_array = {}
 
     def _next_var(self, prefix="r") -> str:
+        """The next numbered name. An argument keeps its source name in the shader, so a
+        temporary that would take one's name steps aside; the numbering does not change."""
         name = f"{prefix}_{self._var_counter}"
         self._var_counter += 1
+        taken = self._argument_names()
+        while name in taken:
+            name += "_"
         return name
+
+    def _argument_names(self):
+        names = getattr(self, "_argument_name_set", None)
+        if names is None:
+            names = self._argument_name_set = frozenset(arg.name for arg in self.graph.args)
+        return names
+
+    def _next_number(self) -> int:
+        """The next number for a group of names that share a suffix (``old_N``, ``aptr_N``):
+        one no argument's name ends in, so none of the group can be an argument's name."""
+        while True:
+            n = self._var_counter
+            self._var_counter += 1
+            if not any(name.endswith(f"_{n}") for name in self._argument_names()):
+                return n
 
     def _pointer_offset_expr(self, value_id: int) -> str:
         """Preserve signed integer offsets at the MSL pointer boundary.
@@ -1793,6 +1813,8 @@ class GenericLowerer(
         if matmul_softmax_info:
             msl = self._lower_matmul_softmax_template(matmul_softmax_info)
             if msl is not None:
+                # The template stands for the whole program: nothing it leaves out may act.
+                self._refuse_fused_template_dropped_ops("row softmax")
                 self._prescan_stores()
                 return msl
 
@@ -1805,6 +1827,8 @@ class GenericLowerer(
         if matmul_epilogue_info:
             msl = self._lower_matmul_softmax_template(matmul_epilogue_info)
             if msl is not None:
+                # The template stands for the whole program: nothing it leaves out may act.
+                self._refuse_fused_template_dropped_ops("epilogue")
                 self._prescan_stores()
                 return msl
 

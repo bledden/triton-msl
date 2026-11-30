@@ -45,6 +45,10 @@ class _DeviceFuncLowerer:
     def _next_var(self, prefix="r") -> str:
         name = f"{prefix}_{self._var_counter}"
         self._var_counter += 1
+        # A parameter keeps its source name: a temporary that would take it steps aside.
+        taken = {arg.name for arg in self.cfunc.args}
+        while name in taken:
+            name += "_"
         return name
 
     def _lookup(self, ssa_id: int) -> str:

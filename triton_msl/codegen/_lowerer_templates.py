@@ -3151,6 +3151,62 @@ class _TemplateMixin:
         lines.append("")
         return "\n".join(lines)
 
+    # Operations of the tt / ttg dialects that compute a value and do nothing else. The
+    # arith and math dialects are pure as a class. Everything else (atomics, prints,
+    # assertions, calls, barriers, control flow, anything new) is taken to act.
+    _FUSED_PURE = frozenset(
+        {
+            "tt.addptr",
+            "tt.broadcast",
+            "tt.clampf",
+            "tt.dot",
+            "tt.expand_dims",
+            "tt.fp_to_fp",
+            "tt.get_num_programs",
+            "tt.get_program_id",
+            "tt.load",
+            "tt.make_range",
+            "tt.reduce",
+            "tt.reduce.return",
+            "tt.reshape",
+            "tt.return",
+            "tt.splat",
+            "ttg.convert_layout",
+            "ttg.local_alloc",
+            "ttg.local_load",
+            "ttg.memdesc_trans",
+        }
+    )
+
+    def _refuse_fused_template_dropped_ops(self, form):
+        """Refuse a program the fused matmul template would not carry out in full.
+
+        The template replaces the whole program with the staged dot, the detected
+        epilogue and one store. The detectors prove the path from the loads to that
+        store; they do not look at what else the program does. An operation off that
+        path is simply not emitted, which is harmless only when it is pure. So every
+        operation of the program, in every region, must be the one store or pure.
+        """
+        from triton_msl.errors import MetalNonRecoverableError
+
+        ops = list(self._addr_op_index().values())
+        stores = sum(1 for op in ops if op.op == "tt.store")
+        foreign = sorted(
+            {
+                op.op
+                for op in ops
+                if op.op != "tt.store" and op.op not in self._FUSED_PURE and not op.op.startswith(("arith.", "math."))
+            }
+        )
+        if foreign or stores != 1:
+            what = f"{foreign}" if foreign else f"{stores} stores"
+            raise MetalNonRecoverableError(
+                f"fused matmul + {form} template does not replay {what}: it emits the dot, the "
+                "epilogue and one store, so this operation's effect would be silently dropped. "
+                "Refusing (correct-or-refuse). Move it to a separate kernel.",
+                op_name=foreign[0] if foreign else "tt.store",
+            )
+
     def _lower_matmul_softmax_template(self, info) -> str:
         """Emit a fused matmul + row-softmax kernel.
 

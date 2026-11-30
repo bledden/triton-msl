@@ -766,6 +766,15 @@ def _dot_count(graph):
 
 
 def emit_msl(mod, metadata, options):
+    """The shader of ``_emit_msl``, refused when a function of it redeclares one of its parameters."""
+    from triton_msl.codegen._parameter_shadow import refuse_redeclared_parameters
+
+    msl = _emit_msl(mod, metadata, options)
+    refuse_redeclared_parameters(msl)
+    return msl
+
+
+def _emit_msl(mod, metadata, options):
     """Convert a TritonGPU IR module to MSL source code.
 
     This is the entry point called by MetalBackend.make_msl().

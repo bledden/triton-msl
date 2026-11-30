@@ -887,12 +887,10 @@ class _ControlFlowMixin:
                         yield_types.append(yt)
                     break
 
-            argument_names = {arg.name for arg in self.graph.args}
             for i, rid in enumerate(result_ids):
-                # Preserve the numbering of later temporaries when an argument owns this name.
+                # Numbered like every other variable (the value id is an address of this
+                # process); _next_var keeps the name apart from an argument's.
                 var_name = self._next_var("ifr")
-                while var_name in argument_names:
-                    var_name += "_"
                 result_vars.append((rid, var_name))
                 yt = yield_types[i] if i < len(yield_types) else "fp32"
                 if i in pointer_results:
@@ -1459,8 +1457,7 @@ class _ControlFlowMixin:
                     mask_var = lookup_val
 
         # Unique variable suffix
-        n = self._var_counter
-        self._var_counter += 1
+        n = self._next_number()
 
         # Determine if this is an unsigned operation
         is_unsigned = rmw_op in ("umax", "umin")
@@ -1762,8 +1759,7 @@ class _ControlFlowMixin:
         is_scalar = not native_result.is_tensor
         atom_shape = native_result.shape
 
-        n = self._var_counter
-        self._var_counter += 1
+        n = self._next_number()
 
         # Determine result type
         if is_float:
