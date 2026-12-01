@@ -49,6 +49,30 @@ The baseline omitted retained checks, and those checks must not be elided to imp
 See [RC limitations](RELEASE_CANDIDATE_LIMITATIONS.md) for the separate current
 main-relative matrix and its 13 open alerts; the older 439 comparison is not that matrix.
 
+**December 1 measurement on the hosted 0.4.0 candidate wheels (`7b45026`).** On one
+M4 Max, a batch-1, 64-token Llama-style forward made four launches with index
+assertions. With assertions enabled, the full forward took about 1.50 ms longer on
+native and 1.54 ms longer on pure in a paired panel. A separate same-shader
+diagnostic attributed about 1.43 ms per forward in each mode to requiring immediate
+assertion status, including the effect on queued work. Both experiments included
+concurrent machine load. PyTorch Inductor enables `assert_indirect_indexing` by
+default in the tested 2.12.1 installation. Setting
+`torch._inductor.config.assert_indirect_indexing = False` before compiling omits
+these generated bounds checks; invalid inputs can then escape detection. The
+benchmark used valid inputs. The released 0.3.0 performs the same immediate status
+read; its price was not paired in these experiments.
+
+In that fixture all four asserting launches index the same embedding table with the
+same token IDs, because Inductor recomputes the lookup inside several fused
+kernels. Computing the embedding once through public calls, with
+`model.get_input_embeddings()` and the decoder compiled separately and the decoder
+called with `inputs_embeds`, left one asserting launch (43 launches in total
+instead of 42) on both wheels. An out-of-range token still raised
+`MetalDeviceAssertionError` in the embedding launch before the decoder was entered,
+and the next valid call succeeded. Its latency against the ordinary forward was
+measured and is unresolved on both wheels; no speedup is claimed for it. These are
+results for one model, one input shape and one machine.
+
 If the host transfer/synchronization itself reports a separate native runtime error,
 it can raise before the launch-local flag is inspected. The attempted-submission
 boundary still prevents replay, but simultaneous native and assertion failures are
