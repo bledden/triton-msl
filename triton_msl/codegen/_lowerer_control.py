@@ -1689,6 +1689,10 @@ class _ControlFlowMixin:
             self.kb.raw_line(f"    if ({lane_guard}) {atomic_result_shared}[0] = {result_var};")
             self.kb.raw_line(f"    threadgroup_barrier(mem_flags::mem_threadgroup);")
             self.kb.raw_line(f"    {result_var} = ({result_msl_type}){atomic_result_shared}[0];")
+            # Every thread reads before the cell can be written again. In a loop the same cell
+            # carries each trip's value, and without this barrier the thread that runs the atomic
+            # could start the next trip and overwrite it while other threads had yet to read.
+            self.kb.raw_line(f"    threadgroup_barrier(mem_flags::mem_threadgroup);")
 
         self.env[ssa.id] = result_var
         self.env_types[ssa.id] = result_dtype
@@ -1863,6 +1867,10 @@ class _ControlFlowMixin:
             self.kb.raw_line(f"    if ({guard}) {atomic_result_shared}[0] = {result_var};")
             self.kb.raw_line(f"    threadgroup_barrier(mem_flags::mem_threadgroup);")
             self.kb.raw_line(f"    {result_var} = ({result_msl_type}){atomic_result_shared}[0];")
+            # Every thread reads before the cell can be written again. In a loop the same cell
+            # carries each trip's value, and without this barrier the thread that runs the atomic
+            # could start the next trip and overwrite it while other threads had yet to read.
+            self.kb.raw_line(f"    threadgroup_barrier(mem_flags::mem_threadgroup);")
 
         self.env[ssa.id] = result_var
         self.env_types[ssa.id] = result_dtype

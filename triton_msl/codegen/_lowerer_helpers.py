@@ -305,6 +305,9 @@ def _shared_memory_phases(msl: str):
     return (contexts, blocks, barriers, transfers) if not stack else None
 
 
+_WRITTEN_ONCE = re.compile(r"atomic(?:_cas)?_single_result_\d+")
+
+
 def _alias_shared_memory(msl: str, *, allocation_aliases=None) -> str:
     """Rewrite threadgroup array declarations to reuse memory.
 
@@ -419,6 +422,11 @@ def _alias_shared_memory(msl: str, *, allocation_aliases=None) -> str:
 
     # 3. Textual separation alone is not cross-thread read completion.
     def overlaps(a, b):
+        # The cell that carries a scalar atomic's returned value is written by the one lane
+        # that ran the atomic and read again on every later pass over the lanes, where
+        # nothing writes it. It is not rewritten each iteration, so it shares with nothing.
+        if _WRITTEN_ONCE.fullmatch(a) or _WRITTEN_ONCE.fullmatch(b):
+            return True
         a0, a1 = live[a]
         b0, b1 = live[b]
         if a0 <= b1 and b0 <= a1:
