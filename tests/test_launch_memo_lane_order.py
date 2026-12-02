@@ -323,6 +323,16 @@ def test_verify_mode_agrees_with_the_uncached_path_on_a_random_sequence(device, 
             grid=rng.choice((1, 1, 2)),
             m=rng.choice((BLOCK, BLOCK, BLOCK // 2)),
         )
+        # _wrapped has no program-id term. Two programs doubling the same
+        # view in place have no single expected byte result.
+        if (
+            kernel is _wrapped
+            and step["m"] == BLOCK
+            and step["grid"] == 2
+            and step["x"] == step["y"]
+            and step["x_offset"] == step["y_offset"]
+        ):
+            step["grid"] = 1
         plan.append(step)
 
     def run(step):
