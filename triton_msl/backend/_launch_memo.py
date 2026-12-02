@@ -43,7 +43,6 @@ VERIFY = os.environ.get("TRITON_MSL_LAUNCH_MEMO_VERIFY", "0") == "1"
 DIAG = os.environ.get("TRITON_MSL_LAUNCH_MEMO_DIAG", "0") == "1"
 LIMIT = 256  # remembered launches per launcher and check; reaching it clears them all
 
-_SCALARS = (int, bool, float)
 _TENSORS = None
 _LANE_TENSORS = None
 _DIAGNOSTICS = {}
@@ -90,7 +89,10 @@ def tensor_facts(value, types=None):
     width, live data pointer). Read at the point the check would read them. ``types`` is
     the exact ``torch.Tensor`` alone unless given.
     """
-    if type(value) not in (_tensor_types() if types is None else types):
+    allowed = _tensor_types() if types is None else types
+    kind = type(value)
+    # Tensor is first on both hot paths. Parameter is additionally allowed for lane order.
+    if not allowed or (kind is not allowed[0] and all(kind is not other for other in allowed[1:])):
         return None
     storage = value.untyped_storage()
     return (
@@ -123,7 +125,8 @@ def matmul_proof_key(descriptor, arguments, signatures, payloads, grid):
     try:
         indices = descriptor[2]
         extents = _grid(grid)
-        if extents is None or type(indices) not in (tuple, list) or len(indices) != 3:
+        index_type = type(indices)
+        if extents is None or (index_type is not tuple and index_type is not list) or len(indices) != 3:
             return None
         facts = []
         for index in indices:
@@ -138,7 +141,8 @@ def matmul_proof_key(descriptor, arguments, signatures, payloads, grid):
         for value, payload in zip(arguments, payloads):
             if payload is None:
                 continue
-            if type(value) not in _SCALARS or type(payload) is not bytes:
+            kind = type(value)
+            if (kind is not int and kind is not bool and kind is not float) or type(payload) is not bytes:
                 return None
         return (extents, tuple(signatures), tuple(payloads), facts[0], facts[1], facts[2])
     except Exception:
@@ -156,7 +160,7 @@ def overlap_key(arguments, scalar_indices):
         return None
     try:
         scalars = tuple(arguments[index] for index in scalar_indices)
-        if any(type(value) not in (int, bool) for value in scalars):
+        if any(kind is not int and kind is not bool for kind in map(type, scalars)):
             return None
         facts = tuple(tensor_facts(arguments[index]) for index in range(3))
     except Exception:
@@ -180,7 +184,10 @@ def quant_gemv_key(tensors, n, k):
     try:
         allowed = _tensor_types()
         for tensor in tensors:
-            if type(tensor) not in allowed or not tensor.is_mps:
+            kind = type(tensor)
+            if not allowed or (kind is not allowed[0] and all(kind is not other for other in allowed[1:])):
+                return None
+            if not tensor.is_mps:
                 return None
             storage = tensor.untyped_storage()
             parts.append((storage.data_ptr(), storage.nbytes(), tensor.storage_offset(), tensor.element_size()))
