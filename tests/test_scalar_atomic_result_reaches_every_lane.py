@@ -119,11 +119,11 @@ def test_every_thread_meets_a_barrier_after_reading_the_shared_value(name, block
         assert reads, text
         # Each atomic keeps its own cell: a later pass over the lanes reads every one of them again.
         cells = re.findall(r"threadgroup \w+ (atomic\w*_single_result_\d+)\[1\];", text)
-        assert (
-            len(cells)
-            == len(set(cells))
-            == len({re.search(r"atomic\w*_single_result_\d+", lines[i]).group() for i in reads})
-        )
+        read_cells = {re.search(r"atomic\w*_single_result_\d+", lines[i]).group() for i in reads}
+        assert len(cells) == len(set(cells))
+        assert set(cells) == read_cells
+        if kernel is _exchange_twice:
+            assert len(cells) == 2, "the two scalar exchanges must keep separate return values"
         for i in reads:
             assert lines[i - 1].startswith("threadgroup_barrier("), ("no barrier before the read", lines[i - 2 : i + 1])
             assert lines[i + 1].startswith("threadgroup_barrier("), ("no barrier after the read", lines[i : i + 3])
