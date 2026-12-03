@@ -22,6 +22,7 @@ import torch
 import triton
 
 import tests.test_fa_bwd_address_witness as witness
+import tests.test_fa_bwd_effects_the_makers_do_not_replay as effects
 import tests.test_what_a_masked_backward_load_supplies as supplies
 from tests.test_fa_bwd_address_witness import CANON, DIM, HC, INST, N, POISON, fa_hits  # noqa: F401
 from triton_msl.errors import MetalNonRecoverableError
@@ -209,32 +210,26 @@ NEAR_MISSES = {
 DELTA_BETWEEN = [("\n    " + STORES["delta"][0] + "\n", "\n"), _again(between=STORES["delta"][0])]
 
 
-@requires_mps
 @pytest.mark.parametrize("name", sorted(NEAR_MISSES))
-def test_a_second_k_load_that_is_not_the_first_refuses(name, fa_hits):
+def test_a_second_k_load_that_is_not_the_first_refuses(name):
     edits, fragment = NEAR_MISSES[name]
     fn = witness._variant(witness.KERNELS["q"], *(edits if isinstance(edits, list) else [edits]))
     with pytest.raises(MetalNonRecoverableError) as refusal:
-        witness._launch("q", fn, witness._inputs("q", seed=1702))
+        effects._lower_fn(fn)
     assert fragment in str(refusal.value)
-    assert fa_hits == []
 
 
-@requires_mps
-def test_a_store_between_the_two_k_loads_refuses(fa_hits):
+def test_a_store_between_the_two_k_loads_refuses():
     fn = witness._variant(witness.KERNELS["q"], *DELTA_BETWEEN)
     with pytest.raises(MetalNonRecoverableError):
-        witness._launch("q", fn, witness._inputs("q", seed=1706))
-    assert fa_hits == []
+        effects._lower_fn(fn)
 
 
-@requires_mps
 @pytest.mark.parametrize("axis", ["d_ptrs[None, :], delta.to(input_dtype)[None, :]"], ids=["row_view"])
-def test_another_view_of_the_delta_store_refuses(axis, fa_hits):
+def test_another_view_of_the_delta_store_refuses(axis):
     fn = witness._variant(witness.KERNELS["q"], (STORES["delta"][0], f"tl.store({axis})"))
     with pytest.raises(MetalNonRecoverableError):
-        witness._launch("q", fn, witness._inputs("q", seed=1704))
-    assert fa_hits == []
+        effects._lower_fn(fn)
 
 
 # A load's `other` that is not zero, next to a whole-tile store. Past N the makers hold zero
@@ -246,7 +241,6 @@ OTHER_ROLES = {
 }
 
 
-@requires_mps
 @pytest.mark.parametrize(
     "kind,role",
     [(kind, role) for kind, roles in OTHER_ROLES.items() for role in roles],
@@ -255,7 +249,7 @@ def test_a_whole_tile_store_with_an_other_that_is_not_zero_refuses(kind, role):
     whole = {"kv": ("dk", "dv"), "q": ("dq", "delta"), "b": ("db",)}[kind]
     fn = supplies._kernel(kind, {role: 0.5}, *_whole(whole))
     with pytest.raises(MetalNonRecoverableError, match="every masked load supplying zero"):
-        witness._launch(kind, fn, witness._inputs(kind, seed=1705))
+        effects._lower_fn(fn)
 
 
 @requires_mps

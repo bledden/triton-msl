@@ -5155,6 +5155,8 @@ class _TemplateMixin:
           ("gemv_int4", int4_msl, in=0, w=1, out=2, scale=3, zero=4, n_idx, k_idx,
            swn_idx, ssn_idx, ng_idx, group_size)
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         import os
 
         if os.environ.get("TRITON_MSL_QUANT_MATMUL", "1") == "0":
@@ -5501,6 +5503,8 @@ class _TemplateMixin:
 
           ("gemv", gemv_msl, in=0, weight=1, out=2, scale=3, zero=4, n_idx=5, k_idx=6, stride_checks)
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         import os
 
         if os.environ.get("TRITON_MSL_QUANT_MATMUL", "1") == "0":
@@ -5760,6 +5764,8 @@ class _TemplateMixin:
 
         dispatched by triton_msl.autotuning._quant_matmul_dispatch.dispatch_quant_matmul.
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         import os
 
         if os.environ.get("TRITON_MSL_QUANT_MATMUL", "1") == "0":
@@ -6323,6 +6329,8 @@ class _TemplateMixin:
         template (make_int8_matmul_pergroup) with a SYNTHESIZED all-zero zeros buffer +
         ssg=0 (so g*ssg=0 -> per-N regardless of the baked group size). Correct-or-refuse.
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         import os
 
         if os.environ.get("TRITON_MSL_QUANT_MATMUL", "1") == "0":

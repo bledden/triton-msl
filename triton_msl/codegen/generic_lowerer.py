@@ -10963,6 +10963,42 @@ class GenericLowerer(
             _refuse("every output stored outside the loop (the makers store once, after it)")
         if any((s.op or "").startswith("tt.atomic") for s in allops):
             _refuse("no atomic update (the makers replay the loads and the output stores only)")
+        # Nor is an effect always a store or an atomic of this body: a helper that is not
+        # inlined writes through ``tt.call``, a print is an effect, and so is assembly that is
+        # not pure (found in review). Arithmetic has none; of everything else only the
+        # operations below, which the proof reads, may stand in a kernel a maker replaces.
+        _replayed = {
+            "scf.for",
+            "scf.yield",
+            "tt.addptr",
+            "tt.bitcast",
+            "tt.broadcast",
+            "tt.dot",
+            "tt.expand_dims",
+            "tt.fp_to_fp",
+            "tt.get_num_programs",
+            "tt.get_program_id",
+            "tt.load",
+            "tt.make_range",
+            "tt.reduce",
+            "tt.reduce.return",
+            "tt.reshape",
+            "tt.return",
+            "tt.splat",
+            "tt.store",
+            "tt.trans",
+            "ttg.convert_layout",
+            "ttg.local_alloc",
+            "ttg.local_load",
+            "ttg.memdesc_trans",
+        }
+        _foreign = sorted(
+            {s.op for s in allops if not (s.op or "").startswith(("arith.", "math.")) and s.op not in _replayed}
+        )
+        if _foreign or getattr(self.graph, "called_funcs", None):
+            _refuse(
+                f"no operation with an effect the makers do not replay ({', '.join(_foreign) or 'a called function'})"
+            )
 
         # ---- packet 134: the score sentinel the P recompute applies (both selects, one value) ----
         # Source: scores -> where(bounds, scores, SNT) / where(Mask != 0, SNT, scores) in either
@@ -11514,7 +11550,9 @@ class GenericLowerer(
                     return False
                 v = _const_val(o)
                 if v is not None:
-                    return v == 0.0
+                    # Plus zero only: minus zero is another value (-0.0 * 0.0 summed is -0.0,
+                    # and a whole-tile store shows that sign past N).
+                    return v == 0.0 and math.copysign(1.0, v) > 0
                 sv = str((o.attrs or {}).get("value", ""))
                 return ("dense<0" in sv) or sv.strip() in ("0", "0.0", "0.000000e+00")
 
@@ -11800,10 +11838,13 @@ class GenericLowerer(
                         continue
                     if _val is None:
                         _refuse(f"the {_r} load's `other` being a decodable fp16 / bf16 / fp32 constant")
-                    if _r in _others and not (_others[_r] == _val or (_others[_r] != _others[_r] and _val != _val)):
+                    if _r in _others and not (
+                        (_others[_r] == _val and math.copysign(1.0, _others[_r]) == math.copysign(1.0, _val))
+                        or (_others[_r] != _others[_r] and _val != _val)
+                    ):
                         _refuse(f"every {_r} load supplying the same `other`")
                     _others[_r] = _val
-            _others = {r: _msl_float(v) for r, v in _others.items() if v != 0.0}
+            _others = {r: _msl_float(v) for r, v in _others.items() if v != 0.0 or math.copysign(1.0, v) < 0}
             _lse_ld = op_by_id.get(_peel_ids(lse_sub_op.operand_ids[1], _bcast))
             if (
                 _lse_ld is None

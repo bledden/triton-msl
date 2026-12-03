@@ -81,6 +81,7 @@ def reporter(monkeypatch, tmp_path):
         sys.modules.pop(name, None)
 
 
+@requires_mps  # the build asks Metal for a device to make each library
 def test_the_reporters_build_completes(reporter):
     metal, _ = reporter
     description = metal.build(dim=DIM)
@@ -251,10 +252,13 @@ def test_the_built_libraries_give_the_gradients(reporter, n_logical, n, heads, b
         actual, expected = got[pointer].double(), want[name]
         assert bool(actual.isfinite().all()) and bool((actual != POISON).all()), name
         size = max(1.0, float(expected[:, logical, logical].abs().max()))
-        if name in ("o", "lse"):
-            # A padded instance has every key masked. The forward kernel applies the sentinel
-            # to its base-2 scores, so what it saves there is its own finite value (the
-            # reporter's "finite garbage"), not this reference's. Its gradients are zero.
-            actual, expected = actual[:, logical], expected[:, logical]
-        # Every other cell of the padded tensors is the attention's value there.
+        if name in ("o", "lse") and n_logical < n:
+            # A padded instance has every key masked, and its V is zero. The forward kernel
+            # applies the sentinel to its base-2 scores and converts its maximum to natural
+            # units when it saves the log-sum-exp, where log(n) rounds away: O is zero and
+            # the saved value is the float32 sentinel times ln 2.
+            expected = expected.clone()
+            saved = (torch.tensor(sentinel, dtype=torch.float32) * 0.6931471824645996).item()
+            expected[:, n_logical:] = 0.0 if name == "o" else saved
+        # Every cell of the padded tensors is compared.
         torch.testing.assert_close(actual, expected, atol=2e-4 * size, rtol=2e-4, msg=lambda m: f"{name}: {m}")

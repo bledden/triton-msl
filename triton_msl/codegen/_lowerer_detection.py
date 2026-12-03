@@ -4073,6 +4073,46 @@ class _DetectionMixin:
             "store_value_id": store_value_id,
         }
 
+    def _has_unhandled_shape_or_quant_effect(self):
+        """Decline replacement when the source has effects outside these makers' vocabulary."""
+        from triton_msl.codegen._lowerer_emission import _all_ops
+
+        for op in _all_ops(self.graph.ops):
+            name = op.op or ""
+            if name.startswith(("arith.", "math.")):
+                continue
+            if name == "tt.load" and (op.attrs or {}).get("isVolatile", False):
+                return True
+            if name not in {
+                "scf.for",
+                "scf.yield",
+                "tt.addptr",
+                "tt.bitcast",
+                "tt.broadcast",
+                "tt.cat",
+                "tt.dot",
+                "tt.expand_dims",
+                "tt.fp_to_fp",
+                "tt.get_num_programs",
+                "tt.get_program_id",
+                "tt.join",
+                "tt.load",
+                "tt.make_range",
+                "tt.reduce",
+                "tt.reshape",
+                "tt.return",
+                "tt.splat",
+                "tt.split",
+                "tt.store",
+                "tt.trans",
+                "ttg.convert_layout",
+                "ttg.local_alloc",
+                "ttg.local_load",
+                "ttg.memdesc_trans",
+            }:
+                return True
+        return False
+
     def _detect_permute_chained_reduce(self):
         """Detect ``load(In) -> trans(perm) -> sum-reduce* -> store(Out)``.
 
@@ -4090,6 +4130,8 @@ class _DetectionMixin:
         from the canonical pattern. Conservative: integer sum reduce only
         (uses ``atomic_int``); anything else falls through.
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         op_by_id = {}
         for s in self.graph.ops:
             op_by_id[s.id] = s
@@ -5281,6 +5323,8 @@ class _DetectionMixin:
 
         Returns dict if matched, None otherwise.
         """
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         # Collect the relevant ops in order.
         load_ssa = None
         store_ssa = None
@@ -5371,6 +5415,8 @@ class _DetectionMixin:
         More specific transpose templates (_detect_transpose_via_reshape,
         _detect_permute_chained_reduce) run first and return None for anything
         they don't own, so this is the general fallback for test_trans_4d."""
+        if self._has_unhandled_shape_or_quant_effect():
+            return None
         load_ssa = store_ssa = trans_ssa = None
         for ssa in self.graph.ops:
             if ssa.op == "tt.load":

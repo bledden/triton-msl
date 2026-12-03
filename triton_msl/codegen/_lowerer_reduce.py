@@ -2041,6 +2041,10 @@ class _ReduceScanMixin:
         kb.raw_line("    }")
         result_var = self._next_var("reduced64")
         kb.raw_line(f"    {msl_type} {result_var} = {sh}[0];")
+        # Every lane reads before any lane goes on: in a loop the lane that owns slot 0 writes
+        # its next value there as the next trip starts, and a second reduction may be staged
+        # in the same memory (the barrier the 32-bit reductions already close their read with).
+        kb.raw_line("    threadgroup_barrier(mem_flags::mem_threadgroup);")
         self.env[ssa.id] = result_var
         self.env_types[ssa.id] = shared_dtype
         # Uniform scalar (every thread reads sh[0]) -- see the 32-bit twin above.
@@ -2230,6 +2234,8 @@ class _ReduceScanMixin:
         self.kb.raw_line(f"    float {rm} = {sh_mean}[0];")
         self.kb.raw_line(f"    float {rv} = {sh_m2}[0];")
         self.kb.raw_line(f"    float {rw} = {sh_w}[0];")
+        # Every lane reads the three slots before any lane goes on (see the 64-bit reduction).
+        self.kb.raw_line(f"    threadgroup_barrier(mem_flags::mem_threadgroup);")
 
         # Store all 3 results in env
         self.env[ssa.id] = rm
