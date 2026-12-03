@@ -267,6 +267,7 @@ add_library(triton_msl_backend SHARED
     ${TRITON_SUPPORT_OBJS}
     ${TRITON_BACKEND_CLOSURE_OBJS}
     python_bindings_bridge.cpp
+    DenseDot.cpp
 )
 
 target_link_libraries(triton_msl_backend
@@ -355,6 +356,7 @@ find_package(pybind11 REQUIRED PATHS "${_pybind11_hint}")
 pybind11_add_module(_triton_msl_cpp NO_EXTRAS MODULE
     python_bindings.cpp
     python_bindings_bridge.cpp
+    DenseDot.cpp
     lib/Conversion/TritonMSLToLLVM.cpp
     lib/Conversion/ElementwiseOpToLLVM.cpp
     lib/Conversion/SharedMemoryOpToLLVM.cpp
@@ -410,6 +412,26 @@ target_include_directories(_triton_msl_cpp PRIVATE
 # without TRITON_EXT_ENABLED, so the failure mode is loud, not silent.
 target_link_libraries(_triton_msl_cpp PRIVATE ${LIBTRITON_PATH})
 
+# Wheels may be installed outside the build machine. Never embed the developer
+# checkout as a fallback lookup path; the runtime provider is the sibling Triton.
+if(TRITON_MSL_WHEEL_OUTPUT)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/wheel-provider.txt" "${LIBTRITON_PATH}\n")
+  set_target_properties(_triton_msl_cpp PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${TRITON_MSL_WHEEL_OUTPUT}"
+      LIBRARY_OUTPUT_DIRECTORY_DEBUG "${TRITON_MSL_WHEEL_OUTPUT}"
+      LIBRARY_OUTPUT_DIRECTORY_RELEASE "${TRITON_MSL_WHEEL_OUTPUT}"
+      BUILD_WITH_INSTALL_RPATH ON
+      INSTALL_RPATH "@loader_path/../triton/_C"
+  )
+  # dynamic_lookup alone can link against a hidden-symbol libtriton. Prove
+  # that this exact provider satisfies the module before producing a wheel.
+  add_custom_command(TARGET _triton_msl_cpp POST_BUILD
+      COMMAND "${Python_EXECUTABLE}" -I -S -c
+          "import ctypes, importlib.util, sys; provider=ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL); spec=importlib.util.spec_from_file_location('_triton_msl_cpp',sys.argv[2]); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); assert callable(mod.lower_dense_dot)"
+          "${LIBTRITON_PATH}" "$<TARGET_FILE:_triton_msl_cpp>"
+      VERBATIM)
+endif()
+
 # macOS: defer MLIR/LLVM symbol resolution to runtime when libtriton.so is
 # loaded into the same process. Same pattern triton_msl_plugin uses.
 if(APPLE)
@@ -435,6 +457,7 @@ set_source_files_properties(
 )
 set_source_files_properties(
     python_bindings_bridge.cpp
+    DenseDot.cpp
     lib/Conversion/TritonMSLToLLVM.cpp
     lib/Conversion/ElementwiseOpToLLVM.cpp
     lib/Conversion/SharedMemoryOpToLLVM.cpp
@@ -449,6 +472,7 @@ set_source_files_properties(
 # ---------------------------------------------------------------------------
 add_library(triton_msl_plugin SHARED
     python_bindings_bridge.cpp
+    DenseDot.cpp
     lib/Conversion/TritonMSLToLLVM.cpp
     lib/Conversion/ElementwiseOpToLLVM.cpp
     lib/Conversion/SharedMemoryOpToLLVM.cpp
@@ -474,6 +498,7 @@ if(APPLE)
 endif()
 set_source_files_properties(
     python_bindings_bridge.cpp
+    DenseDot.cpp
     lib/Conversion/TritonMSLToLLVM.cpp
     lib/Conversion/ElementwiseOpToLLVM.cpp
     lib/Conversion/SharedMemoryOpToLLVM.cpp

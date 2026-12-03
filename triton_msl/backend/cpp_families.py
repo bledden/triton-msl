@@ -3,12 +3,11 @@
 Routing contract:
 - C++ is OFF by default; the attempted elementwise default flip was reverted.
   ENABLED is the family-table selection, not a switch enabling C++ compilation.
-- TRITON_MSL_USE_CPP=1 is an unaudited development opt-in. The known-broken
-  dot route is refused even under that opt-in; the independently generated MSL
-  route may compute it instead, with an explicit disposition/warning.
+- TRITON_MSL_USE_CPP=1 is an unaudited development opt-in. A dedicated native path recognizes a single dense fp32 dot.
+  All other dots stay outside the generic native lowering and can fall back to MSL.
 - Runtime grid dimensions are unavailable at compilation. The old single-tile
   observation cannot prove that a produced C++ binary will only get one tile.
-  Until that contract is implemented/audited, no C++ dot capability is claimed.
+  The dedicated dot carries its shape into the launch-time grid and storage checks.
 - ``TRITON_MSL_FORCE_PYTHON=1`` bypasses C++ entirely (compiler.py).
 - Load volatility is preserved as LLVM volatile, including on masked loads.
   NVIDIA cache/eviction hints on loads and stores are accepted but ignored;
@@ -20,6 +19,26 @@ import re
 
 
 KNOWN_UNSAFE_OPS = frozenset({"tt.dot"})
+
+
+def dense_dot_shape(ttgir_text):
+    """Only the native whole-function proof can select the dedicated AIR dot lowering."""
+    if os.environ.get("TRITON_MSL_USE_CPP") != "1" or not ttgir_text or "tt.dot" not in ttgir_text:
+        return None
+    if os.environ.get("TRITON_MSL_FORCE_PYTHON") == "1":
+        return None
+    try:
+        from triton_msl import _triton_msl_cpp as cpp
+
+        shape = cpp.dense_dot_shape(ttgir_text)
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        return None
+    if type(shape) is not tuple or len(shape) != 3 or any(type(d) is not int or d <= 0 for d in shape):
+        return None
+    m, n, k = shape
+    if max(m * n, m * k, k * n) > 1024:
+        return None
+    return shape
 
 
 def cpp_refusal_reason(ttgir_text):

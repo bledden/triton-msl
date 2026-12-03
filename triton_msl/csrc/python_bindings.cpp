@@ -17,11 +17,34 @@ extern "C" const char* triton_msl_run_to_llvm(const char* mlir_text,
                                                  int lang_major, int lang_minor,
                                                  int optimize_scalar_cfg, int* out_success);
 
+extern "C" bool triton_msl_dense_dot_shape(const char *, int *, int *, int *);
+extern "C" const char *triton_msl_lower_dense_dot(const char *, int, int, int, int);
+
 PYBIND11_MODULE(_triton_msl_cpp, m) {
     m.doc() = "C++ MLIR passes for triton-msl";
     m.def("register_metal_passes", []() {
         triton_msl_register_passes();
     }, "Register all Metal conversion passes with MLIR's pass infrastructure");
+
+    m.def("dense_dot_shape", [](const std::string &mlir_text) -> py::object {
+        int m, n, k;
+        if (mlir_text.find('\0') != std::string::npos ||
+            !triton_msl_dense_dot_shape(mlir_text.c_str(), &m, &n, &k))
+            return py::none();
+        return py::make_tuple(m, n, k);
+    }, py::arg("mlir_text"), "Recognize a single static dense IEEE f32 dot in original TTGIR");
+    m.def("lower_dense_dot", [](const std::string &mlir_text, int air_major, int air_minor,
+                               int lang_major, int lang_minor) {
+        if (mlir_text.find('\0') != std::string::npos)
+            throw std::invalid_argument("unsupported dense dot TTGIR");
+        auto *ir = triton_msl_lower_dense_dot(mlir_text.c_str(), air_major, air_minor,
+                                               lang_major, lang_minor);
+        if (!ir)
+            throw std::invalid_argument("unsupported dense dot TTGIR");
+        return std::string(ir);
+    }, py::arg("mlir_text"), py::arg("air_major"), py::arg("air_minor"),
+       py::arg("lang_major"), py::arg("lang_minor"),
+       "Lower a structurally verified, row-major f32 dot to Metal AIR LLVM IR");
 
     m.def("run_to_llvm", [](const std::string &mlir_text,
                             int air_major, int air_minor,

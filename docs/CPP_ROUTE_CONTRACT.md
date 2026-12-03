@@ -12,44 +12,61 @@ Fallback emits a warning even without `TRITON_MSL_CPP_TRACE=1`; that debug flag
 can additionally show the full exception traceback. Failed C++ compilation does
 not overwrite the MSL block size before fallback.
 
-These are **binary-production** records, not per-launch execution evidence. The
-driver can execute separately emitted MSL through `torch.mps.compile_shader` or
-a specialized runtime template, without using the compiled metallib. A benchmark
-or numeric C++ claim must prove the executed route independently. This change
-does not alter the driver's fast-path choice or claim any C++ speedup/recovery.
+These fields identify the produced binary. Some launch paths can instead execute
+separately generated MSL. The dedicated dense dot binds its loaded pipeline and
+binary digest and dispatches it directly.
 
-## Known-broken dot route
+## Single-program IEEE float32 dot
 
-`tt.dot` is refused by the direct C++ lowering entry before native lowering, and
-the ordinary compiler explicitly de-routes it to its separately generated MSL
-kernel with a recorded reason/warning. This covers customary and quoted generic
-MLIR spellings. It does not silently attempt C++ and hide its failure.
+With a matching optional native compiler installed, the C++ route accepts a
+row-major `C = A @ B` with one program, three fp32 pointers, a zero accumulator
+and tile dimensions M, N and K each equal to 16 or 32. It checks the complete
+TritonGPU IR function, including pointer roles, strides, memory effects and dot
+precision. Each Metal thread computes one output cell from all K terms. The
+runtime checks grid, pipeline thread limit, buffer extents, contiguous views and
+output overlap before dispatch. The inputs may share storage. Both operands and
+the output tile are staged privately. Only the addressed output cells are copied
+back on success. An inference output requires inference mode at launch.
 
-The old evidence covered single-tile grids; multi-tile/grid and loop-carried cases
-are known broken. Compilation does not receive the eventual runtime grid, so a
-small tile or earlier single-tile test does not prove future single-program use.
-Until that launch/layout contract is implemented and audited, **no C++ dot
-capability is claimed**, including single-tile. The MSL route's existing numeric
-controls remain controls for MSL, not a way to label the C++ route green.
+To install the optional native compiler, use a matched **extension-enabled Triton
+source build** and its LLVM/MLIR dependencies. Set `TRITON_ROOT` and `TRITON_BUILD`
+to its source and build directories. Install CMake, pybind11 and the package's
+build dependencies in that environment, then build from the triton-msl 0.4.0
+source or unpacked source distribution.
+
+```sh
+TRITON_MSL_BUILD_CPP=1 python -m pip wheel --no-cache-dir --no-build-isolation --no-deps . -w dist-cpp
+python -m pip install --no-deps --force-reinstall dist-cpp/*.whl
+python -c 'import triton; from triton_msl import _triton_msl_cpp'
+```
+
+The build switch packages the compiler module in the wheel. The independent
+runtime switch `TRITON_MSL_USE_CPP=1` selects it. The regular wheels retain
+the MSL default. The three optional host-side helpers have separate build flags.
+The optional wheel's macOS tag accounts for both the module and the linked Triton library. A stock Triton wheel can lack the native symbols required to load the C++ module.
+
+With the development test dependencies installed, run the following from the
+matching triton-msl checkout under the project GPU lease. Supply a new output
+directory. The comparison starts two processes, verifies the dispatched binary,
+and checks both against the same numerical reference.
+
+```sh
+python tests/compare_cpp_dense_dot.py dot-comparison
+```
+
+Other dot graphs, including program-ID addressing, transposed loads, masks,
+epilogues and loop-carried accumulators, keep their existing MSL routing or
+refusal. A larger runtime grid for an already compiled single-tile C++ kernel
+is refused before dispatch. This implementation carries no performance claim.
 
 ## Text-rewrite boundary
 
-The C++ operation census and annotation/block-size rewrites currently support
-custom MLIR assembly only. Generic quoted operation syntax is explicitly declined
-before native lowering, even for an otherwise simple operation. This is a syntax
-coverage restriction, not a claim that such kernels are mathematically unsafe.
-Quoted module attribute names and values do not trigger this restriction.
+The legacy operation census and annotation rewrites accept custom MLIR assembly.
+They decline generic quoted operations and scalar loads before invoking that
+lowering. A refused ordinary compile can still use its independently produced
+MSL. The dedicated dot recognizer parses the original MLIR and checks the
+operation graph before admitting a tile.
 
-Scalar `tt.load` also refuses at this shared boundary: its known native assertion
-must be guarded for direct `make_llir` calls, not only ordinary compiler routing.
-Both restrictions use the same disposition mechanism as the dot guard: the ordinary
-compiler can use its separately generated MSL, while direct C++ entry refuses.
-Recovering generic quoted syntax requires a structural operation/type/extent parser,
-not another permissive regular expression. No new C++ capability is claimed here.
-
-## What remains
-
-This is not the full C++ audit. Correctness/coverage of the remaining experimental
-families, source/build compatibility of optional native extensions, per-launch
-instrumentation, full candidate gates and exact-release validation remain work.
-No unmeasured performance assertion or default-on flip is made here.
+The numerical comparison covers the eight declared fp32 tile shapes. Other
+experimental compiler families, toolchains, devices and end-to-end performance
+require their own evidence.

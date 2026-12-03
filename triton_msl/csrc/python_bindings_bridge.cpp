@@ -2,6 +2,7 @@
 // This file is compiled with -fno-rtti to match LLVM/MLIR conventions.
 
 #include "triton_msl/Conversion/TritonMSLToLLVM.h"
+#include "DenseDot.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -73,7 +74,8 @@ static void addAIRMetadata(llvm::Module &mod, llvm::Function &kernelFn,
                            unsigned numExplicitArgs,
                            const llvm::SmallVectorImpl<AIRImplicitArg> &implicitArgs,
                            unsigned airVersionMajor, unsigned airVersionMinor,
-                           unsigned langVersionMajor, unsigned langVersionMinor) {
+                           unsigned langVersionMajor, unsigned langVersionMinor,
+                           bool fastMath = true) {
     auto &ctx = mod.getContext();
     auto *i32Ty = llvm::Type::getInt32Ty(ctx);
 
@@ -331,10 +333,10 @@ static void addAIRMetadata(llvm::Module &mod, llvm::Function &kernelFn,
     // air.compile_options
     auto *compileOpts = mod.getOrInsertNamedMetadata("air.compile_options");
     compileOpts->addOperand(llvm::MDNode::get(ctx, {
-        llvm::MDString::get(ctx, "air.compile.denorms_disable")
+        llvm::MDString::get(ctx, fastMath ? "air.compile.denorms_disable" : "air.compile.denorms_enable")
     }));
     compileOpts->addOperand(llvm::MDNode::get(ctx, {
-        llvm::MDString::get(ctx, "air.compile.fast_math_enable")
+        llvm::MDString::get(ctx, fastMath ? "air.compile.fast_math_enable" : "air.compile.fast_math_disable")
     }));
     compileOpts->addOperand(llvm::MDNode::get(ctx, {
         llvm::MDString::get(ctx, "air.compile.framebuffer_fetch_enable")
@@ -383,6 +385,15 @@ static void addAIRMetadata(llvm::Module &mod, llvm::Function &kernelFn,
 // 1. Change device buffer pointer args to addrspace(1)
 // 2. Change scalar args from plain i32 to i32 addrspace(2)* (constant buffer)
 // ---------------------------------------------------------------------------
+
+static void configureAIRTarget(llvm::Module &mod) {
+    mod.setTargetTriple(llvm::Triple("air64_v27-apple-macosx15.0.0"));
+    mod.setDataLayout(
+        "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64"
+        "-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64"
+        "-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256"
+        "-v512:512:512-v1024:1024:1024-n8:16:32");
+}
 
 extern "C" const char* triton_msl_run_to_llvm(const char* mlir_text,
                                                  int air_major, int air_minor,
@@ -467,12 +478,7 @@ extern "C" const char* triton_msl_run_to_llvm(const char* mlir_text,
     }
 
     // Set AIR target triple and data layout
-    llvmMod->setTargetTriple(llvm::Triple("air64_v27-apple-macosx15.0.0"));
-    llvmMod->setDataLayout(
-        "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64"
-        "-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64"
-        "-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256"
-        "-v512:512:512-v1024:1024:1024-n8:16:32");
+    configureAIRTarget(*llvmMod);
 
     // Find the kernel function
     llvm::Function *kernelFn = nullptr;
@@ -812,5 +818,73 @@ extern "C" const char* triton_msl_run_to_llvm(const char* mlir_text,
     llvmMod->print(os, nullptr);
 
     *out_success = 1;
+    return result.c_str();
+}
+
+
+extern "C" bool triton_msl_dense_dot_shape(const char *text, int *m, int *n, int *k) {
+    auto dot = recognizeDenseDot(text);
+    if (!dot)
+        return false;
+    *m = dot->m;
+    *n = dot->n;
+    *k = dot->k;
+    return true;
+}
+
+// This path lowers logical tensor coordinates, independent of the blocked
+// register layout. Each thread computes one output element, so rectangular
+// tiles need no lane ownership reconstruction, shuffle, or shared memory.
+extern "C" const char *triton_msl_lower_dense_dot(const char *text, int airMajor,
+                                                   int airMinor, int langMajor,
+                                                   int langMinor) {
+    auto dot = recognizeDenseDot(text);
+    if (!dot)
+        return nullptr;
+    llvm::LLVMContext ctx;
+    llvm::Module mod("triton_msl_dense_dot", ctx);
+    configureAIRTarget(mod);
+    llvm::IRBuilder<> ir(ctx);
+    auto *ptr = llvm::PointerType::get(ctx, 1);
+    auto *uint3 = llvm::FixedVectorType::get(ir.getInt32Ty(), 3);
+    auto *type = llvm::FunctionType::get(ir.getVoidTy(), {ptr, ptr, ptr, uint3}, false);
+    auto *fn = llvm::Function::Create(type, llvm::Function::ExternalLinkage, dot->symbol, mod);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *work = llvm::BasicBlock::Create(ctx, "compute", fn);
+    auto *end = llvm::BasicBlock::Create(ctx, "end", fn);
+    ir.SetInsertPoint(entry);
+    auto *cell = ir.CreateExtractElement(fn->getArg(3), uint64_t(0), "cell");
+    ir.CreateCondBr(ir.CreateICmpULT(cell, ir.getInt32(dot->m * dot->n)), work, end);
+    ir.SetInsertPoint(work);
+    // Match the generic-pointer representation consumed by the existing AIR
+    // typed-pointer translator. The buffer arguments retain their device ABI.
+    auto *generic = llvm::PointerType::getUnqual(ctx);
+    auto *aBase = ir.CreateAddrSpaceCast(fn->getArg(0), generic, "a.base");
+    auto *bBase = ir.CreateAddrSpaceCast(fn->getArg(1), generic, "b.base");
+    auto *cBase = ir.CreateAddrSpaceCast(fn->getArg(2), generic, "c.base");
+    auto *row = ir.CreateUDiv(cell, ir.getInt32(dot->n));
+    auto *col = ir.CreateURem(cell, ir.getInt32(dot->n));
+    auto *rowStart = ir.CreateMul(row, ir.getInt32(dot->k));
+    auto *fp32 = ir.getFloatTy();
+    llvm::Value *sum = llvm::ConstantFP::get(fp32, 0.0);
+    for (int i = 0; i < dot->k; ++i) {
+        auto *aIndex = ir.CreateAdd(rowStart, ir.getInt32(i));
+        auto *bIndex = ir.CreateAdd(col, ir.getInt32(i * dot->n));
+        auto *a = ir.CreateLoad(fp32, ir.CreateGEP(fp32, aBase, aIndex));
+        auto *b = ir.CreateLoad(fp32, ir.CreateGEP(fp32, bBase, bIndex));
+        sum = ir.CreateFAdd(sum, ir.CreateFMul(a, b));
+    }
+    ir.CreateStore(sum, ir.CreateGEP(fp32, cBase, cell));
+    ir.CreateBr(end);
+    ir.SetInsertPoint(end);
+    ir.CreateRetVoid();
+    llvm::SmallVector<AIRImplicitArg, 1> implicit{{"air.thread_position_in_threadgroup", "lid"}};
+    addAIRMetadata(mod, *fn, 3, implicit, airMajor, airMinor, langMajor, langMinor, false);
+    if (llvm::verifyModule(mod, &llvm::errs()))
+        return nullptr;
+    static thread_local std::string result;
+    result.clear();
+    llvm::raw_string_ostream os(result);
+    mod.print(os, nullptr);
     return result.c_str();
 }

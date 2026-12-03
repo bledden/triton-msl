@@ -472,12 +472,15 @@ class MetalBackend(BaseBackend):
                 The MSL is always available (from the msl stage) for MLX.
                 """
                 ttgir_text = metadata.pop("cpp_ttgir", None)
-                from triton_msl.backend.cpp_families import cpp_refusal_reason
+                from triton_msl.backend.cpp_families import cpp_refusal_reason, dense_dot_shape
 
-                reason = cpp_refusal_reason(ttgir_text) if ttgir_text else "saved TTGIR unavailable"
+                dot_shape = dense_dot_shape(ttgir_text)
+                reason = None
+                if dot_shape is None:
+                    reason = cpp_refusal_reason(ttgir_text) if ttgir_text else "saved TTGIR unavailable"
                 if metadata.get("device_assert") is not None:
                     reason = "retained assertions require the checked MSL launch ABI"
-                if reason is None and MetalBackend._has_complex_ops(ttgir_text):
+                if reason is None and dot_shape is None and MetalBackend._has_complex_ops(ttgir_text):
                     reason = "operations, dtype or layout outside the experimental C++ envelope"
                 if reason is None:
                     # C++ per-thread model: one thread per element.
@@ -499,6 +502,18 @@ class MetalBackend(BaseBackend):
                         # compilation fails.
                         result = MetalBackend.make_metallib_from_llir(llir, cpp_meta, options)
                         metadata["block_size"] = cpp_meta["block_size"]
+                        if dot_shape is not None:
+                            # Bind the runtime proof in the sealed descriptor. Keep the underlying
+                            # source bounds, and never replace this binary with an MSL matmul twin.
+                            metadata["batched_dot_bounds"] = (
+                                "cpp_dense_dot_v1",
+                                *dot_shape,
+                                hashlib.sha256(result).hexdigest(),
+                                metadata.get("batched_dot_bounds"),
+                            )
+                            for field in ("mm_two_kernel", "fast_matmul", "quant_matmul", "flash_attention"):
+                                metadata[field] = None
+                            metadata["output_arg_indices"] = [2]
                         metadata["binary_route"] = "cpp"
                         metadata["cpp_fallback_reason"] = None
                         metadata["cpp_scalar_cfg_metallib_sha256"] = hashlib.sha256(result).hexdigest()
@@ -1523,9 +1538,10 @@ class MetalBackend(BaseBackend):
         tt.dot, tt.trans), raises RuntimeError to trigger fallback to the
         Python/MSL path.
         """
-        from triton_msl.backend.cpp_families import cpp_refusal_reason
+        from triton_msl.backend.cpp_families import cpp_refusal_reason, dense_dot_shape
 
-        reason = cpp_refusal_reason(str(mod))
+        dot_shape = dense_dot_shape(str(mod))
+        reason = cpp_refusal_reason(str(mod)) if dot_shape is None else None
         if reason is not None:
             from triton_msl.errors import MetalNonRecoverableError
 
@@ -1598,9 +1614,13 @@ class MetalBackend(BaseBackend):
         from triton_msl.backend.device_detect import air_version_components
 
         _air = air_version_components()
-        air_llvm_ir_opaque = cpp.run_to_llvm(stripped, _air[0], _air[1], _air[2], _air[3])
+        if dot_shape is None:
+            air_llvm_ir_opaque = cpp.run_to_llvm(stripped, *_air)
+        else:
+            block_size = dot_shape[0] * dot_shape[1]
+            air_llvm_ir_opaque = cpp.lower_dense_dot(ttgir_text, *_air)
         unoptimized_opaque = air_llvm_ir_opaque
-        scalar_cfg = os.environ.get("TRITON_MSL_CPP_SCALAR_CFG") == "1"
+        scalar_cfg = dot_shape is None and os.environ.get("TRITON_MSL_CPP_SCALAR_CFG") == "1"
         scalar_cfg_error = None
         if scalar_cfg:
             try:

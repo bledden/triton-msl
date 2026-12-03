@@ -141,6 +141,29 @@ class ReleaseArtifacts(unittest.TestCase):
         (self.source / "triton_msl/missing.py").write_text("expected = True\n")
         self.rejects("source payload differs")
 
+    def test_cpp_sdist_payload_covers_sources_and_rejects_build_products(self):
+        paths = ("DenseDot.cpp", "DenseDot.h", "CMakeLists.txt", "include/sub/header.h", "lib/sub/CMakeLists.txt")
+        for relative in paths:
+            name = "triton_msl/csrc/" + relative
+            target = self.source / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"fixture")
+            self.sd[name] = b"fixture"
+            for _, payload in self.wheels.values():
+                payload[name] = b"fixture"
+        cached = self.source / "triton_msl/csrc/build/CMakeFiles/compiler.cpp"
+        cached.parent.mkdir(parents=True)
+        cached.write_text("generated")
+        self.write()
+        release.inspect_bundle(self.source, self.dist)
+        for relative in paths:
+            name = "triton_msl/csrc/" + relative
+            self.sd[name] = b"changed"
+            self.rejects("source payload differs")
+            self.sd[name] = b"fixture"
+        self.sd[cached.relative_to(self.source).as_posix()] = b"generated"
+        self.rejects("source payload differs")
+
     def test_wrong_platform_fails_before_build(self):
         with patch.object(release.sys, "platform", "linux"), patch.object(release.subprocess, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "requires GIL-enabled"):

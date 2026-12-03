@@ -57,11 +57,12 @@ platform_args = (
 )
 validation_mode = os.environ.get("TRITON_MSL_BUILD_VALIDATION_NATIVE", "auto")
 extensions = []
-for name, variable, select in (
+host_helpers = (
     ("_validation_native", "TRITON_MSL_BUILD_VALIDATION_NATIVE", validation_extension_enabled),
     ("_packed_native", "TRITON_MSL_BUILD_PACKED_NATIVE", packed_extension_enabled),
     ("_binder_native", "TRITON_MSL_BUILD_BINDER_NATIVE", binder_extension_enabled),
-):
+)
+for name, variable, select in host_helpers:
     default_mode = extension_default_mode(name, validation_mode)
     if select(os.environ.get(variable, default_mode), *platform_args):
         extensions.append(Extension(
@@ -71,4 +72,76 @@ for name, variable, select in (
             # debug maps. Keep symbols, without path-dependent debug maps.
             extra_compile_args=["-O3", "-Wall", "-Wextra", "-g0"],
         ))
-setup(ext_modules=extensions)
+# The packaged C++ path requires a separately built, ABI-matched Triton/LLVM.
+# It is explicitly selected so regular sdist and wheel consumers need no CMake.
+cpp_mode = os.environ.get("TRITON_MSL_BUILD_CPP", "0")
+if cpp_mode not in ("0", "1"):
+    raise ValueError("TRITON_MSL_BUILD_CPP must be 0 or 1")
+build_options = {}
+if cpp_mode == "1":
+    if sys.implementation.name != "cpython" or sys.platform != "darwin" or platform.machine() != "arm64":
+        raise RuntimeError("TRITON_MSL_BUILD_CPP=1 requires CPython on macOS arm64")
+    import re
+    import subprocess
+    from pathlib import Path
+
+    from setuptools.command.bdist_wheel import bdist_wheel
+    from setuptools.command.build_ext import build_ext
+
+    class MetalBuildExt(build_ext):
+        def build_extension(self, ext):
+            if ext.name != "triton_msl._triton_msl_cpp":
+                return super().build_extension(ext)
+            source = Path(__file__).resolve().parent / "triton_msl" / "csrc"
+            target = Path(self.get_ext_fullpath(ext.name)).resolve()
+            build = Path(self.build_temp).resolve() / "cpp"
+            config = "Debug" if self.debug else "Release"
+            subprocess.run(
+                ["cmake", "-S", str(source), "-B", str(build),
+                 f"-DPython_EXECUTABLE={sys.executable}", f"-DCMAKE_BUILD_TYPE={config}",
+                 f"-DTRITON_MSL_WHEEL_OUTPUT={target.parent}"],
+                check=True,
+            )
+            subprocess.run(["cmake", "--build", str(build), "--config", config, "--target", "_triton_msl_cpp"],
+                           check=True)
+            if not target.is_file():
+                raise RuntimeError(f"CMake failed to produce the requested Python extension {target}")
+
+    class MetalWheel(bdist_wheel):
+        def finalize_options(self):
+            # Wheel build tags keep opt-in builds and all host-helper selections
+            # distinct within the same distribution, version and platform.
+            names = {ext.name for ext in self.distribution.ext_modules}
+            bits = "".join("1" if "triton_msl.backend." + name in names else "0"
+                           for name, _, _ in host_helpers)
+            self.build_number = f"{self.build_number or '1'}cpp{bits}"
+            super().finalize_options()
+
+        def get_tag(self):
+            impl, abi, base = super().get_tag()
+            build = self.get_finalized_command("build_ext")
+            provider = (Path(build.build_temp) / "cpp" / "wheel-provider.txt").read_text().strip()
+            platform_tag = re.fullmatch(r"macosx_(\d+)_(\d+)_(?:arm64|universal2)", base)
+            if not platform_tag:
+                raise RuntimeError(f"unsupported C++ wheel platform tag: {base}")
+            minimum = (int(platform_tag[1]), int(platform_tag[2]), 0)
+            # setuptools rounds post-11 Mach-O minor deployment targets down to
+            # major. A binary requiring 15.6 must not claim to run on 15.0.
+            for path in [provider, *(build.get_ext_fullpath(ext.name) for ext in self.distribution.ext_modules)]:
+                commands = subprocess.check_output(["/usr/bin/otool", "-arch", "arm64", "-l", path], text=True)
+                versions = re.findall(r"cmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (?:1|macos)\s+minos ([\d.]+)",
+                                      commands, re.IGNORECASE)
+                if len(versions) != 1:
+                    raise RuntimeError(f"cannot establish macOS arm64 deployment target for {path}")
+                parts = tuple(map(int, versions[0].split(".")))
+                minimum = max(minimum, (*parts, 0, 0)[:3])
+            major = minimum[0] + int(any(minimum[1:]))
+            return impl, abi, f"macosx_{major}_0_arm64"
+
+    # The two platform variants must not reuse build_lib from each other or
+    # from an ordinary build, including incremental builds in one checkout.
+    flavor = "-".join(ext.name.rsplit(".", 1)[-1] for ext in extensions) or "python"
+    build_options = {"cmdclass": {"build_ext": MetalBuildExt, "bdist_wheel": MetalWheel},
+                     "options": {"build": {"build_base": f"build/cpp-{flavor}"}}}
+    extensions.append(Extension("triton_msl._triton_msl_cpp", sources=[]))
+setup(ext_modules=extensions, **build_options)

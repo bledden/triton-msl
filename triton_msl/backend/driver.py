@@ -114,6 +114,60 @@ def _validate_packed_pipeline(pipeline, name, digest, *, owner=None):
         raise LayoutError("host packed argument ABI does not match the loaded pipeline; recompile")
 
 
+def _check_cpp_dense_dot(descriptor, arguments, grid, block_size, pipeline):
+    """Check the one-group, three-buffer contract of the native dense-dot binary."""
+    import torch
+
+    from triton_msl.errors import MetalNonRecoverableError
+
+    if len(descriptor) != 6 or any(type(d) is not int or d <= 0 for d in descriptor[1:4]):
+        raise MetalNonRecoverableError("C++ dense dot: malformed tile descriptor")
+    m, n, k = descriptor[1:4]
+    counts = (m * k, k * n, m * n)
+    if max(counts) > 1024 or block_size != m * n or len(arguments) != 3:
+        raise MetalNonRecoverableError("C++ dense dot: incompatible tile size or buffer count")
+    if any(type(d) is not int or d != 1 for d in grid):
+        raise MetalNonRecoverableError("C++ dense dot: this kernel requires one program")
+    if block_size > pipeline.maxTotalThreadsPerThreadgroup():
+        raise MetalNonRecoverableError("C++ dense dot: tile exceeds the loaded pipeline's thread limit")
+    devices = set()
+    for tensor, count in zip(arguments, counts):
+        if (
+            type(tensor) is not torch.Tensor
+            or tensor.layout != torch.strided
+            or tensor.dtype is not torch.float32
+            or tensor.device.type not in ("cpu", "mps")
+            or not tensor.is_contiguous()
+            or tensor.is_neg()
+            or tensor.numel() < count
+        ):
+            raise MetalNonRecoverableError("C++ dense dot: a contiguous fp32 tensor covering its tile is required")
+        devices.add(tensor.device)
+        storage = tensor.untyped_storage()
+        start = tensor.storage_offset() * 4
+        if start < 0 or start + 4 * count > storage.nbytes():
+            raise MetalNonRecoverableError("C++ dense dot: tile reaches outside backing storage")
+        if not storage.data_ptr():
+            raise MetalNonRecoverableError("C++ dense dot: missing data pointer")
+    if torch.is_inference(arguments[2]) and not torch.is_inference_mode_enabled():
+        raise MetalNonRecoverableError("C++ dense dot: an inference output requires inference mode")
+    if len(devices) != 1:
+        raise MetalNonRecoverableError("C++ dense dot: all three tensors must be on the same device")
+    from triton_msl.autotuning._operand_overlap import output_overlaps_operand
+
+    if output_overlaps_operand(arguments, 2, counts[2], {0: counts[0], 1: counts[1]}, exact=True):
+        raise MetalNonRecoverableError("C++ dense dot: output overlaps an input tile")
+
+
+def _cpp_dot_buffers(arguments, m, n, k):
+    """Snapshot just the two tiles read. Distinct CPU mappings can share file pages."""
+    lhs, rhs, out = arguments
+    inputs = [v.detach().view(-1)[:count].to(device="cpu", copy=True) for v, count in ((lhs, m * k), (rhs, k * n))]
+    output = out.detach().view(-1)[: m * n]
+    scratch = output.to(device="cpu", copy=True)
+    return [*inputs, scratch], output
+
+
 def _strided_storage_reach(t):
     """Number of elements from a tensor's storage_offset to its last addressable
     element + 1 — i.e. how many elements a stride-faithful device buffer must hold.
@@ -1203,7 +1257,9 @@ class MetalLauncher:
             from triton_msl.backend.compiler import _load_stashed_msl
 
             msl_key = getattr(metadata, "msl_hash", None)
-            _stashed = _load_stashed_msl(msl_key)
+            bounds = getattr(metadata, "batched_dot_bounds", None)
+            compiled_dot = isinstance(bounds, (tuple, list)) and bounds and bounds[0] == "cpp_dense_dot_v1"
+            _stashed = None if compiled_dot else _load_stashed_msl(msl_key)
             if _stashed is not None:
                 self._msl, self._msl_block_size = _stashed
             else:
@@ -1348,6 +1404,13 @@ class MetalLauncher:
         # Run after the enter hook and before runtime acquisition or either
         # dispatch route, using the immutable checked descriptor snapshot.
         address_bounds = kernel_metadata[10]
+        cpp_dot = (
+            isinstance(address_bounds, (tuple, list)) and address_bounds and address_bounds[0] == "cpp_dense_dot_v1"
+        )
+        if cpp_dot:
+            _check_cpp_dense_dot(address_bounds, flat_args, (gridX, gridY, gridZ), kernel_metadata[3], function)
+            _validate_packed_pipeline(function, self.kernel_name, address_bounds[4])
+            address_bounds = address_bounds[5]
         tail_access_bounds = batched_dot_bounds = None
         validated_tail_bounds = None
         if isinstance(address_bounds, (tuple, list)) and address_bounds and address_bounds[0] in _ATTENTION_SCALAR_TAGS:
@@ -1825,6 +1888,8 @@ class MetalLauncher:
         from . import _host_dispatch
 
         _host_dispatch.check_pending()
+        if cpp_dot:
+            flat_args, cpp_output = _cpp_dot_buffers(flat_args, *kernel_metadata[10][1:4])
 
         # Pack arguments into Metal buffers.
         # Strategy:
@@ -2432,6 +2497,10 @@ class MetalLauncher:
                     dst = (ctypes.c_char * nbytes).from_address(tensor.data_ptr())
                     ctypes.memmove(dst, (ctypes.c_char * nbytes).from_buffer(src_view), nbytes)
 
+            if cpp_dot:
+                cpp_output.copy_(flat_args[2])
+                if cpp_output.device.type == "mps":
+                    _torch.mps.synchronize()
         finally:
             if pool_reusable:
                 _release_host_pool_buffers(pool, pool_releases)

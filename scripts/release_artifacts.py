@@ -73,8 +73,15 @@ def inspect_bundle(source, dist):
     require('triton_msl/__init__.py' in package, 'Missing package')
     source_package = {p.relative_to(source).as_posix(): p.read_bytes()
                       for p in (source / 'triton_msl').rglob('*')
-                      if p.is_file() and p.suffix in ('.py', '.c')}
-    require({n: b for n, b in package.items() if n.endswith(('.py', '.c'))} == source_package,
+                      if p.is_file() and p.suffix in ('.py', '.c') and not p.is_relative_to(source / 'triton_msl/csrc')}
+    csrc = source / 'triton_msl/csrc'
+    cpp_files = [*csrc.glob('*.cpp'), *csrc.glob('*.h'), *csrc.glob('CMakeLists.txt'),
+                 *(csrc / 'include').rglob('*.h')]
+    for name in ('*.cpp', '*.h', 'CMakeLists.txt'):
+        cpp_files.extend((csrc / 'lib').rglob(name))
+    source_package.update({p.relative_to(source).as_posix(): p.read_bytes() for p in cpp_files})
+    require({n: b for n, b in package.items() if n.endswith(('.py', '.c')) or n.startswith('triton_msl/csrc/')}
+            == source_package,
             'sdist source payload differs from checkout')
     for mode in ('native', 'pure'):
         payload = wheel_payload(dist / expected[mode])
@@ -109,7 +116,7 @@ def build_bundle(source, dist):
     # Pin both the actual compiler architecture and the matching wheel tag.
     # inspect_bundle still verifies every helper's thin arm64 Mach-O header.
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET='15.0', ARCHFLAGS='-arch arm64',
-               _PYTHON_HOST_PLATFORM='macosx-15.0-arm64',
+               _PYTHON_HOST_PLATFORM='macosx-15.0-arm64', TRITON_MSL_BUILD_CPP='0',
                TRITON_MSL_BUILD_VALIDATION_NATIVE='0', TRITON_MSL_BUILD_PACKED_NATIVE='0',
                TRITON_MSL_BUILD_BINDER_NATIVE='0')
     env.pop('PYTHONPATH', None)

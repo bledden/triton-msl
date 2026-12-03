@@ -31,4 +31,8 @@ exclude triton_msl/backend/_binder_native*.dylib
 # Source distribution only: retain everything needed to attempt the explicitly
 # optional C++ build. This does not build, enable, or qualify that route.
 # Enumerated suffixes avoid copying local build products into the archive.
-recursive-include triton_msl/csrc *.cpp *.h CMakeLists.txt
+include triton_msl/csrc/*.cpp triton_msl/csrc/*.h triton_msl/csrc/CMakeLists.txt
+recursive-include triton_msl/csrc/include *.h
+recursive-include triton_msl/csrc/lib *.cpp *.h CMakeLists.txt
+exclude triton_msl/_triton_msl_cpp*.so
+exclude triton_msl/_triton_msl_cpp*.dylib

@@ -81,6 +81,7 @@ include = ["triton_msl*"]
 # A local experiment binary must never leak into a pure-Python wheel as data.
 # Declared Extension products are installed by build_ext, not package-data copy.
 [tool.setuptools.exclude-package-data]
+"triton_msl" = ["_triton_msl_cpp*.so", "_triton_msl_cpp*.dylib"]
 "triton_msl.backend" = ["_validation_native*.so", "_validation_native*.dylib",
                         "_packed_native*.so", "_packed_native*.dylib",
                         "_binder_native*.so", "_binder_native*.dylib"]
