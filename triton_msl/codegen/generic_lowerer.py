@@ -12,6 +12,7 @@ Metal-specific considerations:
 - All FP16/BF16 computation done in float, cast at load/store
 """
 
+import copy
 import math
 import os
 import re
@@ -10949,6 +10950,20 @@ class GenericLowerer(
         if m_res is None:
             _refuse("the mask pointer")
 
+        # The makers read what the source reads and store each output once. Every other write
+        # is an effect they would leave out. A second store to an output's own tile passes the
+        # address witness (it is that role's address), and an atomic update is neither a load
+        # nor a store: a dQ kernel whose delta the key loop overwrote was emitted as the plain
+        # kernel, and returned the row sum where the source holds the value stored last.
+        if len(stores) != {"q": 2, "kv": 2, "b": 1}[kind]:
+            _refuse("one store per output and no other (a further store is not replayed)")
+        # Each maker stores after its loop, whatever the trip count. A store inside the
+        # source's loop runs once per iteration, and not at all when the loop does not run.
+        if any(s.op == "tt.store" for loop in allops if loop.op == "scf.for" for s in _walk(loop.region_ops or [])):
+            _refuse("every output stored outside the loop (the makers store once, after it)")
+        if any((s.op or "").startswith("tt.atomic") for s in allops):
+            _refuse("no atomic update (the makers replay the loads and the output stores only)")
+
         # ---- packet 134: the score sentinel the P recompute applies (both selects, one value) ----
         # Source: scores -> where(bounds, scores, SNT) / where(Mask != 0, SNT, scores) in either
         # order -> subf(., lse) -> mulf(., inv_ln2) -> exp2. The template replays SNT on
@@ -11763,6 +11778,7 @@ class GenericLowerer(
             }
             _staged = {"kv": ("q", "do", "lse", "delta"), "q": ("k", "v")}.get(kind, ())
             _others = {}
+            _other_than_zero = False  # some load other than the Mask's supplies a value that is not zero
             for _ld in allops:
                 if _ld.op != "tt.load":
                     continue
@@ -11778,6 +11794,7 @@ class GenericLowerer(
                     if not _roles:
                         _refuse("a constant `other` only on a load the proof recognises")
                     _val = _float_const(_oc)
+                    _other_than_zero = True
                 for _r in _roles:
                     if _r not in _staged:
                         continue
@@ -11919,6 +11936,7 @@ class GenericLowerer(
                 _need(reduce_op.id, ("j",), "delta = rowsum over d of O(j,d) * dO(j,d)")
 
             _output_casts = {}
+            _unmasked = set()  # the output roles the source stores as whole tiles
             _store_roles = {st.id: role for role, st in out_stores.items()}
 
             def _out_cast(st):
@@ -11973,6 +11991,13 @@ class GenericLowerer(
                         break
                     shape = _extract_shape(o_.type_str or "") or None
                     cur = o_.operand_ids[0] if (o_.op in _LAY and o_.operand_ids) else cur
+                if len(st.operand_ids or []) == 2:
+                    # No mask: the source stores the whole tile, the rows or keys past N_CTX
+                    # included. The makers compute those elements as the source does (each
+                    # masked load's zero, the sentinel's score) and store them where the source
+                    # stores them; the address witness covers every element of the tile.
+                    _unmasked.add(_store_roles[st.id])
+                    return
                 if len(st.operand_ids or []) < 3:
                     _refuse(f"{what} stored under a mask")
                 mo = _mask_orient(st.operand_ids[2], shape) if len(want) == 2 else ((_leaf_coord(st.operand_ids[2]),))
@@ -12015,6 +12040,69 @@ class GenericLowerer(
                 y = op_by_id.get(_yielded(lid, i))
                 return y, bids[i + 1]
 
+            _k_again = []
+
+            def _k_read_again(vid, what):
+                """Whether this operand is the score dot's scaled K, read from the tensor a second time.
+
+                The source may load K twice in one iteration, once per orientation, and scale
+                each load. The two values are one tile, element for element, when: both loads
+                read the K argument at the same cells (the address witness compares each with
+                the maker's one K address, in its own orientation); both drop exactly the keys
+                past N_CTX and supply the same value there; both are multiplied by the same
+                scale argument in the same type, with the same rounding; and no store runs
+                between them, so both read the same memory. The makers stage that tile once.
+                """
+                second = op_by_id.get(_root(vid))
+                if second is None or second.op != "arith.mulf" or len(second.operand_ids or []) != 2:
+                    return False
+                loads = [op_by_id.get(_root(x)) for x in second.operand_ids]
+                loads = [o for o in loads if o is not None and o.op == "tt.load" and o.operand_ids]
+                if len(loads) != 1 or loads[0].id == k_load.id:
+                    return False
+                again = loads[0]
+                where = resolve_2d(again.operand_ids[0])
+                if where is None or where[0] != k_res[0]:
+                    return False
+                recorded = _rounding.get("round_k")
+                _, product = _scaled_load(vid, again.operand_ids[0], what + ": the K read again")
+                if _rounding.get("round_k") != recorded or _elem_of(product.type_str) != _elem_of(_km.type_str):
+                    _refuse(f"{what}: K read again and scaled in the type of the score dot's K")
+                if _elem_of(again.type_str) != _elem_of(k_load.type_str):
+                    _refuse(f"{what}: K read again in the type of the score dot's K")
+                if _orient(again.id) != ("k", "d"):
+                    _refuse(f"{what}: K read again as K(k,d) under exactly the key boundary")
+                if "k" in _others:
+                    _refuse(f"{what}: both K loads supplying zero past the key boundary")
+
+                # Both loads in one region, and no store between them in program order.
+                def _flat(ops):
+                    for o in ops:
+                        yield o
+                        yield from _flat(getattr(o, "region_ops", None) or [])
+                        yield from _flat(getattr(o, "else_ops", None) or [])
+
+                def _home(ops):
+                    ids = [o.id for o in ops]
+                    if k_load.id in ids and again.id in ids:
+                        return ops
+                    for o in ops:
+                        for inner in (getattr(o, "region_ops", None), getattr(o, "else_ops", None)):
+                            found = _home(inner) if inner else None
+                            if found is not None:
+                                return found
+                    return None
+
+                home = _home(self.graph.ops)
+                if home is None:
+                    _refuse(f"{what}: both K loads in one block of the program")
+                order = [o for o in _flat(home)]
+                first, last = sorted(i for i, o in enumerate(order) if o.id in (k_load.id, again.id))
+                if any(o.op == "tt.store" or "atomic" in (o.op or "") for o in order[first : last + 1]):
+                    _refuse(f"{what}: no store between the two K loads")
+                _k_again.append(again.id)
+                return True
+
             def _acc_dot(st, a_root, b_addr, what, scaled=False, b_root=None):
                 y, ba = _acc_of(st, scaled)
                 if y is None or y.op != "tt.dot" or len(y.operand_ids or []) < 3:
@@ -12024,7 +12112,7 @@ class GenericLowerer(
                         f"{what}: the first operand being exactly the proved value (or the source's recorded rounding of it)"
                     )
                 if b_root is not None:
-                    if _root(y.operand_ids[1]) != b_root:
+                    if _root(y.operand_ids[1]) != b_root and not _k_read_again(y.operand_ids[1], what):
                         _refuse(f"{what}: the second operand being exactly the scaled K value used by the score dot")
                 else:
                     _raw_load(y.operand_ids[1], b_addr, f"{what}: the second operand")
@@ -12059,10 +12147,20 @@ class GenericLowerer(
                     _refuse("the dbias accumulation being exactly ITS OWN loop carry plus dS")
             if set(_output_casts) != set(out_stores):
                 _refuse("a proved conversion for every output store role")
+            if _unmasked and _other_than_zero:
+                # Past N_CTX the makers hold each masked load's zero wherever only an unmasked
+                # store can observe it; another `other` there would be another source.
+                _refuse("every masked load supplying zero where an output is stored without its boundary mask")
             return {
                 "k_orient": k_orient,
                 "v_orient": v_orient,
-                "rounding": {**_rounding, "output_casts": _output_casts, **({"others": _others} if _others else {})},
+                "k_loads": [k_load.id] + _k_again,
+                "rounding": {
+                    **_rounding,
+                    "output_casts": _output_casts,
+                    **({"others": _others} if _others else {}),
+                    **({"unmasked": tuple(sorted(_unmasked))} if _unmasked else {}),
+                },
             }
 
         # ----- N_CTX (loop bound) + H (mask cross-head divisor): shared by q/kv -----
@@ -12185,9 +12283,43 @@ class GenericLowerer(
                     return False
                 return False
 
+            def _column_view(st):
+                """``tl.store(ptrs[:, None], values[:, None])`` as the store of ``values`` at ``ptrs``.
+
+                An ``expand_dims`` moves no element and changes no address, so the [n, 1] store
+                writes each value of the one-dimensional tensor at its own pointer. Only that
+                spelling is read: both operands expanded along axis 1, directly at the store.
+                A mask, when there is one, keeps its place; its leaf is found through the
+                expansion like any other broadcast.
+                """
+                if len(st.operand_ids or []) < 2:
+                    return st, False
+                inner = []
+                for vid in st.operand_ids[:2]:
+                    o = op_by_id.get(vid)
+                    shape = _extract_shape((o.type_str or "") if o is not None else "")
+                    if (
+                        o is None
+                        or o.op != "tt.expand_dims"
+                        or len(o.operand_ids or []) != 1
+                        or (o.attrs or {}).get("axis") != 1
+                        or not shape
+                        or len(shape) != 2
+                        or shape[1] != 1
+                    ):
+                        return st, False
+                    inner.append(o.operand_ids[0])
+                view = copy.copy(st)
+                view.operand_ids = inner + list(st.operand_ids[2:])
+                return view, True
+
             dlt_res = dq_res = _dq_addr = None
             _dlt_store = _dq_store = None
+            _dlt_column = False
             for st_ in stores:
+                _view, _is_column = _column_view(st_)
+                if len(_view.operand_ids) > 1 and _is_column and _traces_to_reduce(_view.operand_ids[1]):
+                    st_, _dlt_column = _view, True
                 if len(st_.operand_ids) > 1 and _traces_to_reduce(st_.operand_ids[1]):
                     dlt_res = resolve_1d(st_.operand_ids[0])
                     _dlt_store = st_
@@ -12301,6 +12433,8 @@ class GenericLowerer(
                 "out_dtype": out_dtype,
                 "k_orient": _ds["k_orient"],
                 "v_orient": _ds["v_orient"],
+                "k_loads": _ds["k_loads"],
+                "delta_column": _dlt_column,
                 "rounding": _ds.get("rounding") or {},  # packet 174
             }
 
@@ -12856,9 +12990,22 @@ class GenericLowerer(
                 "axes": [(2 + i, i, coords[axis][0]) for i, axis in enumerate(layout)],
             }
 
+        k_role = _role("k", "K", "load", batch, tuple(info.get("k_orient") or ()))
+        k_loads = list(info.get("k_loads") or [])
+        if len(k_loads) > 1:
+            # K read once per orientation (the detector proved the values one tile): the first
+            # load as the score dot orients it, each later one as K(k, d). A stride belongs to
+            # its logical axis, so the later layout names the first one's slot for each axis.
+            slot = {axis: 2 + i for i, axis in enumerate(info["k_orient"])}
+            again = (
+                (coords["k"][1], coords["d"][1]),
+                [(slot[axis], i, coords[axis][0]) for i, axis in enumerate(("k", "d"))],
+            )
+            k_role["ops"] = {k_loads[0]: (k_role["shape"], k_role["axes"])}
+            k_role["ops"].update({op_id: again for op_id in k_loads[1:]})
         roles = [
             _role("q", "Q", "load", batch, ("j", "d")),
-            _role("k", "K", "load", batch, tuple(info.get("k_orient") or ())),
+            k_role,
             _role("v", "V", "load", batch, tuple(info.get("v_orient") or ())),
             _role("do", "dO", "load", batch, ("j", "d")),
             _role("bias", "Bias", "load", plane, ("j", "k")),
@@ -12874,7 +13021,7 @@ class GenericLowerer(
         elif kind == "q":
             roles += [
                 _role("o", "O", "load", batch, ("j", "d")),
-                _role("delta", "Delta", "store", batch, ("j",)),
+                dict(_role("delta", "Delta", "store", batch, ("j",)), column=bool(info.get("delta_column"))),
                 _role("dq", "DQ", "store", batch, ("j", "d")),
             ]
         else:

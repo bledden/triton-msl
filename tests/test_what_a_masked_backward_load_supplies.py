@@ -219,8 +219,11 @@ def _row_sums(x, dim, dtype):
     return r(r(c[:, 0] + c[:, 2]) + r(c[:, 1] + c[:, 3]))
 
 
-def _source(kind, t, others, sentinel, n, dim, dtype, tile=(BLOCK, BLOCK), scale=None):
-    """The source on one head and instance, tile by tile, rounding where it rounds."""
+def _source(kind, t, others, sentinel, n, dim, dtype, tile=(BLOCK, BLOCK), scale=None, whole=()):
+    """The source on one head and instance, tile by tile, rounding where it rounds.
+
+    ``whole`` names the outputs whose store has no boundary mask: every row of each tile is
+    written, the ones past ``n`` too (tests/test_fa_bwd_whole_tile_stores.py)."""
     bj, bk = tile
     r = lambda x: x.to(dtype).double()  # a value of the tensors' type
     f = lambda x: x.float().double()  # an fp32 value
@@ -257,9 +260,9 @@ def _source(kind, t, others, sentinel, n, dim, dtype, tile=(BLOCK, BLOCK), scale
                 delta, _ = _tile(t["delta"][0, 0], j0, n, o("delta"), bj)
                 ds = r(f(p * (f(_mm(dob, vb.T)) - delta[:, None])))
                 dk = dk + _mm(ds.T, qb)
-            rows = int(keep_k.sum())
-            out["dk"][0, 0, k0 : k0 + rows] = r(f(f(dk) * sm))[:rows]
-            out["dv"][0, 0, k0 : k0 + rows] = r(f(dv))[:rows]
+            rows = {name: bk if name in whole else int(keep_k.sum()) for name in ("dk", "dv")}
+            out["dk"][0, 0, k0 : k0 + rows["dk"]] = r(f(f(dk) * sm))[: rows["dk"]]
+            out["dv"][0, 0, k0 : k0 + rows["dv"]] = r(f(dv))[: rows["dv"]]
     else:
         for j0 in range(0, n, bj):
             qb, keep_j = _tile(q, j0, n, o("q"), bj)
@@ -274,9 +277,9 @@ def _source(kind, t, others, sentinel, n, dim, dtype, tile=(BLOCK, BLOCK), scale
                 vb, _ = _tile(v, k0, n, o("v"), bk)
                 ds = r(f(p * (f(_mm(dob, vb.T)) - delta[:, None])))
                 dq = dq + _mm(ds, kb)
-            rows = int(keep_j.sum())
-            out["dq"][0, 0, j0 : j0 + rows] = r(f(dq))[:rows]
-            out["delta"][0, 0, j0 : j0 + rows] = delta[:rows]
+            rows = {name: bj if name in whole else int(keep_j.sum()) for name in ("dq", "delta")}
+            out["dq"][0, 0, j0 : j0 + rows["dq"]] = r(f(dq))[: rows["dq"]]
+            out["delta"][0, 0, j0 : j0 + rows["delta"]] = delta[: rows["delta"]]
     return [out[name] for name in OUTPUTS[kind]]
 
 

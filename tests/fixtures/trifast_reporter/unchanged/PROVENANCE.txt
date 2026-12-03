@@ -1,0 +1,6 @@
+Reporter fork Janssena/trifast 92abd91978774f4a9d8355e5bbd83cb224d7c9b7 (MIT License; notice in third_party/trifast/LICENSE).
+Byte copies of src/trifast/triton.py and src/trifast/metal.py. Nothing in either file is edited.
+SHA256 triton.py 11313cc660cc10c9da151692726798aa0240fe9915e694ea835e4a6247f0365d
+SHA256 metal.py  6e5212cf0b1ea415b2ff3129b019eeeb40e5b5c6aa338688e30b32732e871574
+tests/test_trifast_reporter_unchanged_build.py imports them behind stand-ins for the package's CUDA autotuner
+(trifast.autotune, trifast.autotune_helpers) and for platformdirs. The stand-ins are not part of these files.

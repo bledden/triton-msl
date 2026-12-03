@@ -1285,3 +1285,132 @@ def test_dense_column_clip_by_the_sequence_length_refuses_at_lowering(name, head
     sig = {n: "*fp32" if n in ("Q", "K", "V", "Out") else "i32" for n in fn.arg_names if n not in const}
     with pytest.raises(MetalNonRecoverableError, match=_FA_CLIP):
         _lower(fn, sig, const).lower()
+
+
+# ---------------------------------------------------------------------------------------
+# Two spellings of one tile the detector may name: a column view, one access per orientation
+# ---------------------------------------------------------------------------------------
+
+
+@triton.jit
+def _views(X, Y, sxr, sxc, syr, N, B: tl.constexpr):
+    """Y[rows of program 0] = row sums of X read as X(r, c) plus X read again as X(c, r), transposed."""
+    pid = tl.program_id(0)
+    r = pid * B + tl.arange(0, B)
+    c = tl.arange(0, B)
+    a = tl.load(X + r[:, None] * sxr + c[None, :] * sxc)
+    b = tl.load(X + c[:, None] * sxc + r[None, :] * sxr)
+    y = tl.sum(a + tl.trans(b), axis=1)
+    tl.store((Y + r * syr)[:, None], y[:, None])
+
+
+_VIEW_A = "tl.load(X + r[:, None] * sxr + c[None, :] * sxc)"
+_VIEW_B = "tl.load(X + c[:, None] * sxc + r[None, :] * sxr)"
+_VIEW_Y = "tl.store((Y + r * syr)[:, None], y[:, None])"
+
+
+def _views_roles(graph, column=True, ops=True):
+    index = {a.name: a.index for a in graph.args}
+    rows = lambda env: [env.atom(("pid", 0)) * 4 + i for i in range(4)]
+    cols = lambda env: [0, 1, 2, 3]
+    loads = [op.id for op in graph.ops if op.op == "tt.load"]
+    assert len(loads) == 2
+    x = {
+        "name": "X",
+        "arg": index["X"],
+        "kind": "load",
+        "strides": [index["sxr"], index["sxc"]],
+        "shape": (4, 4),
+        "scalars": [],
+        "axes": [(0, 0, rows), (1, 1, cols)],
+    }
+    if ops:
+        # The second load holds the same tile with its axes exchanged: slot 0 is still the row stride.
+        x["ops"] = {loads[0]: (x["shape"], x["axes"]), loads[1]: ((4, 4), [(1, 0, cols), (0, 1, rows)])}
+    y = {
+        "name": "Y",
+        "arg": index["Y"],
+        "kind": "store",
+        "strides": [index["syr"]],
+        "shape": (4,),
+        "scalars": [],
+        "axes": [(0, 0, rows)],
+        "column": column,
+    }
+    return [x, y], index
+
+
+def _views_graph(*edits):
+    return _graph(_variant(_views, *edits), dict(B=4), ("X", "Y"))
+
+
+def test_witness_reads_a_column_view_and_an_access_per_orientation():
+    from triton_msl.codegen._address_witness import prove_template_addresses
+
+    graph = _views_graph()
+    roles, index = _views_roles(graph)
+    assert prove_template_addresses(graph, roles, None) == {"X": [index["sxr"], index["sxc"]], "Y": [index["syr"]]}
+
+
+def test_witness_reads_neither_spelling_unless_the_detector_names_it():
+    from triton_msl.codegen._address_witness import WitnessRefusal, prove_template_addresses
+
+    graph = _views_graph()
+    roles, _ = _views_roles(graph, column=False)
+    with pytest.raises(WitnessRefusal, match=r"Y: an access that is not one \(4,\) tile"):
+        prove_template_addresses(graph, roles, None)
+    roles, _ = _views_roles(graph, ops=False)
+    with pytest.raises(WitnessRefusal, match="X: the source load address is not the template's"):
+        prove_template_addresses(graph, roles, None)
+
+
+@pytest.mark.parametrize(
+    "edit,message",
+    [
+        # The second access is another tile, or the same cells in the first one's order.
+        (
+            (_VIEW_B, _VIEW_B.replace("r[None, :]", "(r + 1)[None, :]")),
+            "X: the source load address is not the template's",
+        ),
+        (
+            (_VIEW_B, _VIEW_B.replace("c[:, None]", "(c + 1)[:, None]")),
+            "X: the source load address is not the template's",
+        ),
+        ((_VIEW_B, _VIEW_A), "X: the source load address is not the template's"),
+        (
+            (_VIEW_B, _VIEW_B.replace("* sxc", "* sxr").replace("r[None, :] * sxr", "r[None, :] * sxc")),
+            "X: the source load address is not the template's",
+        ),
+        (
+            (_VIEW_Y, _VIEW_Y.replace("(Y + r * syr)", "(Y + (r + 1) * syr)")),
+            "Y: the source store address is not the template's",
+        ),
+    ],
+    ids=["row_plus_1", "column_plus_1", "first_orientation_again", "strides_exchanged", "column_view_row_plus_1"],
+)
+def test_witness_refuses_a_named_spelling_at_another_address(edit, message):
+    from triton_msl.codegen._address_witness import WitnessRefusal, prove_template_addresses
+
+    graph = _views_graph(edit)
+    roles, _ = _views_roles(graph)
+    with pytest.raises(WitnessRefusal) as info:
+        prove_template_addresses(graph, roles, None)
+    assert message in str(info.value)
+
+
+def test_witness_wants_one_access_per_named_operation():
+    from triton_msl.codegen._address_witness import WitnessRefusal, prove_template_addresses
+
+    graph = _views_graph()
+    roles, _ = _views_roles(graph)
+    first, second = roles[0]["ops"]
+    roles[0]["ops"] = {first: roles[0]["ops"][first]}
+    with pytest.raises(WitnessRefusal, match="X: an access the template's proof does not name"):
+        prove_template_addresses(graph, roles, None)
+    roles[0]["ops"] = {
+        first: roles[0]["ops"][first],
+        second: ((4, 4), roles[0]["axes"]),
+        -1: ((4, 4), roles[0]["axes"]),
+    }
+    with pytest.raises(WitnessRefusal):
+        prove_template_addresses(graph, roles, None)

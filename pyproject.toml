@@ -101,7 +101,11 @@ extend-exclude = ["triton_msl/_vendor/applegpu/applegpu.py", "triton_msl/_vendor
 
 # Preserve the byte-pinned upstream reporter fixture; lint still checks it.
 [tool.ruff.format]
-exclude = ["tests/fixtures/trifast_reporter/kernels.py"]
+exclude = [
+    "tests/fixtures/trifast_reporter/kernels.py",
+    "tests/fixtures/trifast_reporter/unchanged/trifast/metal.py",
+    "tests/fixtures/trifast_reporter/unchanged/trifast/triton.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]

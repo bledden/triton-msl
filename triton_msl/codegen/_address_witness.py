@@ -415,6 +415,10 @@ class AddressWitness:
 
     def offsets(self, env):
         """[(kind, base argument index, offset)] for every load and store, in graph order."""
+        return [access[:3] for access in self.located(env)]
+
+    def located(self, env):
+        """``offsets`` with the id of the operation that makes each access as a fourth entry."""
         out = []
         for op, kind, guarded in self.accesses:
             if guarded:
@@ -422,7 +426,7 @@ class AddressWitness:
             pointer = self.value(op.operand_ids[0], env)
             if not isinstance(pointer, _Ptr):
                 raise WitnessRefusal("a load or store whose address is not rooted at a pointer argument")
-            out.append((kind, pointer.base, pointer.off))
+            out.append((kind, pointer.base, pointer.off, op.id))
         return out
 
 
@@ -437,6 +441,13 @@ def prove_template_addresses(graph, roles, loop):
     lists of coordinate times ``strides[slot]``. A role with ``table`` (``fn(env) -> the
     entries the template reads``) is an index table instead: every source read of it must be
     one unmasked scalar read of one of those entries.
+
+    Two spellings of one tile are read when the detector names them. ``column`` (true): the
+    source accesses a one-dimensional role through an [n, 1] view, the same addresses in the
+    same order. ``ops`` ({operation id: (shape, axes)}): the source accesses the role once per
+    listed operation, each in its own orientation; every access must be one of them, each is
+    compared with the template's address in the orientation given for it, and all of them
+    with the one set of strides bound from the first.
 
     ``loop`` is ``None`` when the template's loop was specialised away, else ``(bound, step)``:
     the source must have exactly one loop, over ``range(0, bound, step)``.
@@ -456,14 +467,24 @@ def prove_template_addresses(graph, roles, loop):
     if len(by_arg) != len(roles) + len(tables):
         raise WitnessRefusal("two template roles on one pointer argument")
     for role in roles:
-        if any(n < 2 for n in role["shape"]):
+        layouts = [(role["shape"], role["axes"])] + list((role.get("ops") or {}).values())
+        if any(n < 2 for shape, _axes in layouts for n in shape):
             raise WitnessRefusal(f"{role['name']}: a tile axis shorter than two elements")
+
+    def _layout(role, op_id):
+        """The (shape, axes) the template's address takes for this access of the role."""
+        if "ops" not in role:
+            return role["shape"], role["axes"]
+        if op_id not in role["ops"]:
+            raise WitnessRefusal(f"{role['name']}: an access the template's proof does not name")
+        return role["ops"][op_id]
+
     rng = random.Random(_SEED)
     pool = sorted(a.index for a in graph.args if not a.is_ptr and str(a.type_str) == "i32")
 
     def _grouped(env):
         grouped = {}
-        for kind, base, off in witness.offsets(env):
+        for kind, base, off, op_id in witness.located(env):
             role = by_arg.get(base)
             if role is None:
                 raise WitnessRefusal("a load or store on a pointer the template does not replay")
@@ -473,12 +494,17 @@ def prove_template_addresses(graph, roles, loop):
                 continue
             if kind != role["kind"]:
                 raise WitnessRefusal(f"{role['name']}: a {kind} where the template performs a {role['kind']}")
-            if not isinstance(off, _Tensor) or off.shape != tuple(role["shape"]):
-                raise WitnessRefusal(f"{role['name']}: an access that is not one {role['shape']} tile")
-            grouped.setdefault(base, []).append(off)
+            if role.get("column") and isinstance(off, _Tensor) and len(off.shape) == 2 and off.shape[1] == 1:
+                off = _Tensor(off.shape[:1], off.data)
+            shape, axes = _layout(role, op_id)
+            if not isinstance(off, _Tensor) or off.shape != tuple(shape):
+                raise WitnessRefusal(f"{role['name']}: an access that is not one {tuple(shape)} tile")
+            grouped.setdefault(base, []).append((off, tuple(shape), axes))
         for role in roles:
             if role["arg"] not in grouped:
                 raise WitnessRefusal(f"{role['name']}: no source {role['kind']}")
+            if "ops" in role and len(grouped[role["arg"]]) != len(role["ops"]):
+                raise WitnessRefusal(f"{role['name']}: not one access per operation the proof names")
         return grouped
 
     # Isolate each stride: with every coordinate atom at zero the tile's first element is the
@@ -496,15 +522,15 @@ def prove_template_addresses(graph, roles, loop):
     bound = {}
     for role in roles:
         strides = list(role["strides"])
-        reference = base[role["arg"]][0]
+        reference, shape, axes = base[role["arg"]][0]
         wanted = {}
         for slot, atom in role["scalars"]:
-            wanted[slot] = raised[_key(atom, zero)][role["arg"]][0].data[0] - reference.data[0]
-        for slot, axis, coords in role["axes"]:
+            wanted[slot] = raised[_key(atom, zero)][role["arg"]][0][0].data[0] - reference.data[0]
+        for slot, axis, coords in axes:
             line = coords(zero)
-            if len(line) != role["shape"][axis] or line[1] - line[0] != 1:
+            if len(line) != shape[axis] or line[1] - line[0] != 1:
                 raise WitnessRefusal(f"{role['name']}: a template coordinate that is not a unit-step tile")
-            unit = _size(role["shape"][axis + 1 :])
+            unit = _size(shape[axis + 1 :])
             wanted[slot] = reference.data[unit] - reference.data[0]
         for slot, value in wanted.items():
             candidates = [strides[slot]] + [s for s in role["strides"]] + pool + ["c1"]
@@ -527,18 +553,18 @@ def prove_template_addresses(graph, roles, loop):
         for role in roles:
             strides = bound[role["name"]]
             origin = sum(env.atom(_key(atom, env)) * stride_value(strides[slot], env) for slot, atom in role["scalars"])
-            expected = _Tensor((), [origin])
-            for slot, axis, coords in sorted(role["axes"], key=lambda term: term[1]):
-                step = stride_value(strides[slot], env)
-                shape = [1] * len(role["shape"])
-                shape[axis] = role["shape"][axis]
-                line = _Tensor(shape, [c * step for c in coords(env)])
-                expected = (
-                    _add(_broadcast(line, role["shape"]), expected.data[0])
-                    if not expected.shape
-                    else _add(expected, _broadcast(line, role["shape"]))
-                )
-            for off in grouped[role["arg"]]:
+            for off, tile, axes in grouped[role["arg"]]:
+                expected = _Tensor((), [origin])
+                for slot, axis, coords in sorted(axes, key=lambda term: term[1]):
+                    step = stride_value(strides[slot], env)
+                    shape = [1] * len(tile)
+                    shape[axis] = tile[axis]
+                    line = _Tensor(shape, [c * step for c in coords(env)])
+                    expected = (
+                        _add(_broadcast(line, tile), expected.data[0])
+                        if not expected.shape
+                        else _add(expected, _broadcast(line, tile))
+                    )
                 if off.data != expected.data:
                     raise WitnessRefusal(
                         f"{role['name']}: the source {role['kind']} address is not the template's "

@@ -2921,6 +2921,32 @@ def _bwd_kv_subtile_size(head_dim, block_j, block_k):
     return None
 
 
+def _bwd_unmasked(unmasked, roles):
+    """The output roles the source stores as whole tiles, with no boundary mask on the store.
+
+    The makers compute every element of a tile the way the source does, the rows and keys
+    past N_CTX included (each masked load's zero there, the sentinel's score). A masked
+    store drops those elements; an unmasked one writes them, at the addresses the source
+    writes, whatever N_CTX is.
+    """
+    unmasked = tuple(unmasked or ())
+    if len(set(unmasked)) != len(unmasked) or not set(unmasked) <= set(roles):
+        raise ValueError(f"unmasked backward stores must be distinct roles among {roles!r}")
+    return frozenset(unmasked)
+
+
+def _bwd_kv_stores(unmasked, dk, dv):
+    """The device stores that close a dK / dV tile: under the key boundary, or bare for a role
+    the source stores as a whole tile."""
+    lines = (
+        ("dk", f"DK[dk_base + krow*dk_sn + dd*dk_sk] = {dk};"),
+        ("dv", f"DV[dv_base + krow*dv_sn + dd*dv_sk] = {dv};"),
+    )
+    if not unmasked:
+        return "        if (krow < N_CTX) {\n" + "".join(f"            {line}\n" for _, line in lines) + "        }"
+    return "\n".join(f"        {'' if role in unmasked else 'if (krow < N_CTX) '}{line}" for role, line in lines)
+
+
 def _bwd_output_casts(output_casts, roles, legacy_cast):
     """Closed per-store replay contract; None preserves the direct-maker legacy API.
 
@@ -2952,6 +2978,7 @@ def make_flash_attention_bwd_kv_kernel(
     runtime_neg_inf=False,
     output_casts=None,
     others=None,
+    unmasked=(),
 ):
     """Tiled FA-2 BACKWARD dK/dV for biased/triangle attention (route-only ABI).
 
@@ -2979,6 +3006,8 @@ def make_flash_attention_bwd_kv_kernel(
         raise ValueError("make_flash_attention_bwd_kv_kernel is route-only (needs arg_decls/bindings)")
 
     store_cast_k, store_cast_v = _bwd_output_casts(output_casts, ("dk", "dv"), store_cast)
+    unmasked = _bwd_unmasked(unmasked, ("dk", "dv"))
+    _stores = _bwd_kv_stores(unmasked, store_cast_k("dk_acc[i] * scale"), store_cast_v("dv_acc[i]"))
     D, BJ, BK = head_dim, BLOCK_J, BLOCK_K
     # packet 174: the source's rounding points (None = fp32 source). K is staged as the
     # source's k * scale in every type, so a product that overflows does so where the source's does.
@@ -3194,10 +3223,7 @@ kernel void {kernel_name}(
 
     for (uint i = lid; i < KS*D; i += TPG) {{
         uint kk = i / D, dd = i % D; uint krow = ks_start + kk;
-        if (krow < N_CTX) {{
-            DK[dk_base + krow*dk_sn + dd*dk_sk] = {store_cast_k("dk_acc[i] * scale")};
-            DV[dv_base + krow*dv_sn + dd*dv_sk] = {store_cast_v("dv_acc[i]")};
-        }}
+{_stores}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
@@ -3221,6 +3247,7 @@ def make_flash_attention_bwd_kv_kernel_simd(
     runtime_neg_inf=False,
     output_casts=None,
     others=None,
+    unmasked=(),
 ):
     """simdgroup-MMA FA-2 backward dK/dV (same ABI/bindings as the scalar template).
 
@@ -3246,6 +3273,8 @@ def make_flash_attention_bwd_kv_kernel_simd(
         raise ValueError("make_flash_attention_bwd_kv_kernel_simd is route-only (needs arg_decls/bindings)")
 
     store_cast_k, store_cast_v = _bwd_output_casts(output_casts, ("dk", "dv"), store_cast)
+    unmasked = _bwd_unmasked(unmasked, ("dk", "dv"))
+    _stores = _bwd_kv_stores(unmasked, store_cast_k("tg_dS[i] * scale"), store_cast_v("tg_P[i]"))
     D, BJ, BK = head_dim, BLOCK_J, BLOCK_K
     # packet 174: the source's rounding points (None = fp32 source). K is staged as the
     # source's k * scale in every type, so a product that overflows does so where the source's does.
@@ -3498,10 +3527,7 @@ kernel void {kernel_name}(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = lid; i < BK*D; i += TPG) {{
         uint kk = i / D, dd = i % D; uint krow = k_start + kk;
-        if (krow < N_CTX) {{
-            DK[dk_base + krow*dk_sn + dd*dk_sk] = {store_cast_k("tg_dS[i] * scale")};
-            DV[dv_base + krow*dv_sn + dd*dv_sk] = {store_cast_v("tg_P[i]")};
-        }}
+{_stores}
     }}
 }}
 """
@@ -3548,6 +3574,7 @@ def make_flash_attention_bwd_q_kernel(
     runtime_neg_inf=False,
     output_casts=None,
     others=None,
+    unmasked=(),
 ):
     """Tiled FA-2 BACKWARD dQ + delta for biased/triangle attention (route-only ABI).
 
@@ -3573,6 +3600,22 @@ def make_flash_attention_bwd_q_kernel(
         raise ValueError("narrow delta reduction requires the proved D=32 simdgroup binary/XOR route")
 
     store_cast_q, store_cast_delta = _bwd_output_casts(output_casts, ("dq", "delta"), store_cast)
+    unmasked = _bwd_unmasked(unmasked, ("dq", "delta"))
+    _delta_store = f"Delta[dlt_base + jrow*dlt_sm] = {store_cast_delta('dl')};"
+    # A masked delta store lies inside the row guard; an unmasked one follows it and writes
+    # the zero the source sums past N_CTX too.
+    _delta_in = "" if "delta" in unmasked else f"            {_delta_store}\n"
+    _delta_out = f"        {_delta_store}\n" if "delta" in unmasked else ""
+    _dq_guard = "" if "dq" in unmasked else "if (jrow < N_CTX) "
+    _dp_dot = "for (uint d = 0u; d < D; d++) dp += {} * tg_V[kk*D + d];"
+    _dp_load = "float(dO[do_base + jrow*do_sm + d*do_sk])"
+    # A row past N_CTX reaches the device only through an unmasked dQ store. Its dP is the
+    # source's dot over the dO load's zero there, each product kept (0 * a non-finite V is NaN).
+    _dp_loop = (
+        _dp_dot.format(f"((jrow < N_CTX) ? {_dp_load} : 0.0f)")
+        if "dq" in unmasked
+        else "if (jrow < N_CTX) " + _dp_dot.format(_dp_load)
+    )
 
     D, BJ, BK = head_dim, BLOCK_J, BLOCK_K
     # packet 174: the source's rounding points (None = fp32 source). The staged K IS the
@@ -3723,9 +3766,8 @@ kernel void {kernel_name}(
         if (jrow < N_CTX) {{
             for (uint d = 0u; d < D; d++)
                 dl += {_dp_rd("float(O[o_base + jrow*o_sm + d*o_sk]) * float(dO[do_base + jrow*do_sm + d*do_sk])")};
-            Delta[dlt_base + jrow*dlt_sm] = {store_cast_delta("dl")};
-        }}
-        tg_delta[i] = dl;
+{_delta_in}        }}
+{_delta_out}        tg_delta[i] = dl;
         tg_lse[i] = (jrow < N_CTX) ? Lse[lse_base + jrow*lse_sm] : 0.0f;
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3767,7 +3809,7 @@ kernel void {kernel_name}(
                 float dp = 0.0f;
                 // packet 136: the source's dO load is masked (other = 0) beyond N_CTX; a physical
                 // padding row must never be read (0 * NaN is NaN). In-range cells stay unconditional.
-                if (jrow < N_CTX) for (uint d = 0u; d < D; d++) dp += float(dO[do_base + jrow*do_sm + d*do_sk]) * tg_V[kk*D + d];
+                {_dp_loop}
                 tg_dS[i] = {_ds_rd("tg_P[i] * (dp - tg_delta[jj])")};
             }}
         }}
@@ -3785,7 +3827,7 @@ kernel void {kernel_name}(
 
     for (uint i = lid; i < JS*D; i += TPG) {{
         uint jj = i / D, dd = i % D; uint jrow = j_start + jj;
-        if (jrow < N_CTX) DQ[dq_base + jrow*dq_sm + dd*dq_sk] = {store_cast_q("dq_acc[i]")};
+        {_dq_guard}DQ[dq_base + jrow*dq_sm + dd*dq_sk] = {store_cast_q("dq_acc[i]")};
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
@@ -3810,6 +3852,7 @@ def make_flash_attention_bwd_q_kernel_simd(
     runtime_neg_inf=False,
     output_casts=None,
     others=None,
+    unmasked=(),
 ):
     """simdgroup-MMA FA-2 backward dQ + delta (same ABI/bindings as the scalar template).
 
@@ -3831,6 +3874,15 @@ def make_flash_attention_bwd_q_kernel_simd(
         raise ValueError("make_flash_attention_bwd_q_kernel_simd is route-only (needs arg_decls/bindings)")
 
     store_cast_q, store_cast_delta = _bwd_output_casts(output_casts, ("dq", "delta"), store_cast)
+    unmasked = _bwd_unmasked(unmasked, ("dq", "delta"))
+    _delta_store = f"Delta[dlt_base + jrow*dlt_sm] = {store_cast_delta('dl')};"
+    # A masked delta store lies inside the row guard; an unmasked one follows it and writes
+    # the zero the source sums past N_CTX too.
+    _delta_in = "" if "delta" in unmasked else f"            {_delta_store}\n"
+    _delta_out = f"        {_delta_store}\n" if "delta" in unmasked else ""
+    _dq_guard = "" if "dq" in unmasked else "if (jrow < N_CTX) "
+    _narrow_in = "" if "delta" in unmasked else f"        if (delta_d_lane == 0u)\n            {_delta_store}\n"
+    _narrow_out = f"        {_delta_store}\n" if "delta" in unmasked else ""
     D, BJ, BK = head_dim, BLOCK_J, BLOCK_K
     # packet 174: the source's rounding points (None = fp32 source). The staged K IS the
     # source's k * scale (rounded with round_k), which also feeds the dQ dot: no store-time scale.
@@ -3856,9 +3908,8 @@ def make_flash_attention_bwd_q_kernel_simd(
         if (jrow < N_CTX) {{
             for (uint d = 0u; d < D; d++)
                 dl += {_dp_rd("float(O[o_base + jrow*o_sm + d*o_sk]) * tg_dO[i*D + d]")};
-            Delta[dlt_base + jrow*dlt_sm] = {store_cast_delta("dl")};
-        }}
-        tg_delta[i] = dl;
+{_delta_in}        }}
+{_delta_out}        tg_delta[i] = dl;
         tg_lse[i] = (jrow < N_CTX) ? Lse[lse_base + jrow*lse_sm] : 0.0f;
     }}"""
     else:
@@ -3896,11 +3947,9 @@ def make_flash_attention_bwd_q_kernel_simd(
         dl = {_delta_round("dl + delta_peer2")};
         float delta_peer1 = simd_shuffle_xor(dl, 1u);
         dl = {_delta_round("dl + delta_peer1")};
-        if (delta_d_lane == 0u)
-            Delta[dlt_base + jrow*dlt_sm] = {store_cast_delta("dl")};
-    }}
+{_narrow_in}    }}
     if (delta_d_lane == 0u) {{
-        tg_delta[i] = dl;
+{_narrow_out}        tg_delta[i] = dl;
         tg_lse[i] = (jrow < N_CTX) ? Lse[lse_base + jrow*lse_sm] : 0.0f;
     }}"""
     if not (D % 8 == 0 and BJ % 8 == 0 and BK % 8 == 0 and D <= 32 and BJ <= 32 and BK <= 32):
@@ -4119,7 +4168,7 @@ kernel void {kernel_name}(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = lid; i < BJ*D; i += TPG) {{
         uint jj = i / D, dd = i % D; uint jrow = j_start + jj;
-        if (jrow < N_CTX) DQ[dq_base + jrow*dq_sm + dd*dq_sk] = {store_cast_q("tg_P[i]")};
+        {_dq_guard}DQ[dq_base + jrow*dq_sm + dd*dq_sk] = {store_cast_q("tg_P[i]")};
     }}
 }}
 """
@@ -4156,6 +4205,7 @@ def make_flash_attention_bwd_b_kernel(
     mask_batch_div=None,
     runtime_neg_inf=False,
     output_casts=None,
+    unmasked=(),
 ):
     """Tiled FA-2 BACKWARD dbias for biased/triangle attention (route-only ABI).
 
@@ -4178,6 +4228,7 @@ def make_flash_attention_bwd_b_kernel(
         raise ValueError("make_flash_attention_bwd_b_kernel is route-only (needs arg_decls/bindings)")
 
     (store_cast_b,) = _bwd_output_casts(output_casts, ("db",), store_cast)
+    unmasked = _bwd_unmasked(unmasked, ("db",))
 
     D, BJ, BK = head_dim, BLOCK_J, BLOCK_K
     # packet 174: the source's rounding point q * full(scale, dtype) (None = fp32 source). Q is
@@ -4250,6 +4301,24 @@ def make_flash_attention_bwd_b_kernel(
             raise ValueError(f"{kernel_name}: runtime_neg_inf requires bindings['neg_inf']")
         scale_decl += f"\n    const float neg_inf = {bindings['neg_inf']};"
     _masked_cond = "jrow < N_CTX && krow < N_CTX" if runtime_neg_inf else "false"
+    _dp_loop = (
+        "if (jrow < N_CTX) for (uint d = 0u; d < D; d++)  // packet 136: masked dO load beyond N_CTX\n"
+        "                    dp += float(dO[do_hbase + ii*do_si + jrow*do_sm + d*do_sk]) * tg_V[kk*D + d];"
+    )
+    _db_guard = "if (jrow < N_CTX && krow < N_CTX)\n            "
+    if unmasked:
+        # The source stores the whole tile, so the cells past N_CTX are results too: the
+        # sentinel's P on every one of them, and a dP whose dO is the masked load's zero
+        # (never the device there), each product kept as the source's dot keeps it.
+        if not runtime_neg_inf:
+            raise ValueError("bwd_b: an unmasked store needs the source's sentinel (runtime_neg_inf)")
+        _masked_cond = "true"
+        _dp_loop = (
+            "for (uint d = 0u; d < D; d++)\n"
+            "                    dp += ((jrow < N_CTX) ? float(dO[do_hbase + ii*do_si + jrow*do_sm + d*do_sk]) : 0.0f)"
+            " * tg_V[kk*D + d];"
+        )
+        _db_guard = ""
     _masked_p = "exp2((neg_inf - tg_lse[jj]) * inv_ln2)" if runtime_neg_inf else "0.0f"
     _mz = f"(z / {mask_batch_div})" if mask_batch_div is not None else "z"
 
@@ -4354,8 +4423,7 @@ kernel void {kernel_name}(
             uint jj = i / BK, kk = i % BK; uint jrow = j_start + jj;
             {{  // packet 134: no P != 0 fast-skip (see the kv/q makers)
                 float dp = 0.0f;
-                if (jrow < N_CTX) for (uint d = 0u; d < D; d++)  // packet 136: masked dO load beyond N_CTX
-                    dp += float(dO[do_hbase + ii*do_si + jrow*do_sm + d*do_sk]) * tg_V[kk*D + d];
+                {_dp_loop}
                 db_acc[i] += tg_P[i] * (dp - tg_delta[jj]);
             }}
         }}
@@ -4364,8 +4432,7 @@ kernel void {kernel_name}(
 
     for (uint i = lid; i < BJ*BK; i += TPG) {{
         uint jj = i / BK, kk = i % BK; uint jrow = j_start + jj, krow = k_start + kk;
-        if (jrow < N_CTX && krow < N_CTX)
-            DB[db_base + jrow*db_sm + krow*db_sn] = {store_cast_b("db_acc[i]")};
+        {_db_guard}DB[db_base + jrow*db_sm + krow*db_sn] = {store_cast_b("db_acc[i]")};
     }}
 }}
 """
