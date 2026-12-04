@@ -1,17 +1,25 @@
 {
   "schema": 1,
   "objective": "Faithful, safe, capable and fast Triton on Metal with reliable integration/distribution and maintainable architecture. No compensating score.",
-  "active_investigation": "The artifact receipt on 2f55717 covers the hosted 7b45026 wheels. The small IEEE matmul experiment is complete. The initial prototype could reuse a stale overlap verdict after a runtime callback. The repaired local wheels restored the live overlap check and were evaluated against matching local 7b45026 wheels and released 0.3.0. The repaired prototype missed the pure enqueue threshold and the native GPT-2 control. The release candidate remains 7b45026. Both small-matmul rows remain open. See astra-launch-prototype-20261130/repaired-installed/recount.json.",
+  "active_investigation": "Hosted 2acb5a1, run 47202867850: 10 current reviewed receipts in the isolated release ledger. Current scopes and limits are in each row. Pending rows retain their protocol requirements.",
   "obligations": [
     {
       "id": "correctness",
-      "state": "open",
-      "next_experiment": "Bind independent source-aware oracles for outputs, saved outputs, gradients, tails and nonfinite behavior."
+      "state": "evidence_ready",
+      "next_experiment": "Hosted native and pure wheels each matched all 14,040 case dispositions under the published oracle, including numerical, gradient, exceptional-value and historical regression checks within the documented M4 Max scope.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/correctness.json",
+        "sha256": "b302417d387a1f361e7aaa31bedc103087eaee0e62648c14ae6c9365cef6f0f9"
+      }
     },
     {
       "id": "safety",
-      "state": "open",
-      "next_experiment": "Map bounds, alias, synchronization, dispatch and owner-lifetime obligations to positive/adverse controls."
+      "state": "evidence_ready",
+      "next_experiment": "Both default wheels matched all 140 role-order outputs and 850 alias/grid dispositions per wheel, with 678 computed and 172 classified refusals. Scoped positive and adverse safety controls and scalar-atomic evidence passed.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/safety.json",
+        "sha256": "6f44603ec33354060c913891dd0ba73e41e864be1e1fd4897f6e0f92346362f0"
+      }
     },
     {
       "id": "capability",
@@ -21,7 +29,7 @@
     {
       "id": "performance",
       "state": "open",
-      "next_experiment": "Reproduce per-workload baselines and attribute cold, host and device costs; compare credible admissible alternatives. 2026-11-09: Current installed source1f79f3c2 versus November3 installed candidate:4 separate correctness workers pass,8 timing workers retain7200samples,all output hashes equal. All9native means slower1.47\u201310.07%;pure mixed; substantial worker variation,descriptive only,no general gain or causal regression claim. CPU standalone toolchain identity4.651s,cached43.5us;1/4/8-worker probes retain identical identity/full-byte reads,serial slower,four versus eight unresolved. Product unchanged. Evidence installed-current-comparison-20261109-native-access/FINDINGS.txt; initial sandbox refusal retained separately. No closure or old-release recovery claim."
+      "next_experiment": "Reproduce per-workload baselines and attribute cold, host and device costs; compare credible admissible alternatives. 2026-11-09: Current installed source1f79f3c2 versus November3 installed candidate:4 separate correctness workers pass,8 timing workers retain7200samples,all output hashes equal. All9native means slower1.47–10.07%;pure mixed; substantial worker variation,descriptive only,no general gain or causal regression claim. CPU standalone toolchain identity4.651s,cached43.5us;1/4/8-worker probes retain identical identity/full-byte reads,serial slower,four versus eight unresolved. Product unchanged. Evidence installed-current-comparison-20261109-native-access/FINDINGS.txt; initial sandbox refusal retained separately. No closure or old-release recovery claim."
     },
     {
       "id": "resources",
@@ -35,8 +43,12 @@
     },
     {
       "id": "distribution",
-      "state": "open",
-      "next_experiment": "Qualify isolated native/pure installed artifacts, helper/import origins, cold binder modes and toolchain pipeline selection."
+      "state": "evidence_ready",
+      "next_experiment": "On each hosted standard wheel 1,366 distribution controls reconciled. Relocated imports, package bytes, helper identities and inherited control limits were checked.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/distribution.json",
+        "sha256": "7f9d088ca3917aa774a09fc17a8b93e8dc8a4176afe1ee4490650886b8f7fa3b"
+      }
     },
     {
       "id": "maintainability",
@@ -635,7 +647,7 @@
         },
         "caveat": "Single observations; MLP and GPT-2 shared a worker."
       },
-      "next_experiment": "Reproduce retained process/cache protocol then add independent fresh-process measurements, splitting identity/compilation/first checked result. Do not extrapolate component savings. 2026-11-09: Related first add call with fresh caches remains9.74\u201312.53s on current installed modes; excludes import/data setup,only2observations per arm. Standalone exact toolchain identity4.651s is a separate CPU process and must not be subtracted as a measured public-call share. Inventory profiles/concurrency samples in installed-current-comparison-20261109-native-access;full-byte contract preserved,default unchanged. 2026-11-09: Actual first-public-add attribution completed:plain13.926s;separate profiled10.369s with backend hash9.228s cumulative and make_metallib0.177s (instrumented,nested costs,not ordinary shares). Scratch read-buffer and name-only-traversal experiments retain identical toolchain digests but no reliable gain;not promoted. Traversal104CPUcontrols pass,4framework controls separately blocked/deselected by no-Torch guard. Native nine-case counter run numerically passes,binder/identity hits acrossall9,scalar hits on4routes;no general fastpath-inactivity explanation. All installed/product files unchanged. Evidence cold-public-attribution-20261109/FINDINGS.txt. Next target: repeated inventory/provider work under full-byte checks;no buffer/default/source relaxation or performance closure."
+      "next_experiment": "Reproduce retained process/cache protocol then add independent fresh-process measurements, splitting identity/compilation/first checked result. Do not extrapolate component savings. 2026-11-09: Related first add call with fresh caches remains9.74–12.53s on current installed modes; excludes import/data setup,only2observations per arm. Standalone exact toolchain identity4.651s is a separate CPU process and must not be subtracted as a measured public-call share. Inventory profiles/concurrency samples in installed-current-comparison-20261109-native-access;full-byte contract preserved,default unchanged. 2026-11-09: Actual first-public-add attribution completed:plain13.926s;separate profiled10.369s with backend hash9.228s cumulative and make_metallib0.177s (instrumented,nested costs,not ordinary shares). Scratch read-buffer and name-only-traversal experiments retain identical toolchain digests but no reliable gain;not promoted. Traversal104CPUcontrols pass,4framework controls separately blocked/deselected by no-Torch guard. Native nine-case counter run numerically passes,binder/identity hits acrossall9,scalar hits on4routes;no general fastpath-inactivity explanation. All installed/product files unchanged. Evidence cold-public-attribution-20261109/FINDINGS.txt. Next target: repeated inventory/provider work under full-byte checks;no buffer/default/source relaxation or performance closure."
     },
     {
       "id": "cold/pure/add",
@@ -651,7 +663,7 @@
         },
         "caveat": "Single observations; MLP and GPT-2 shared a worker."
       },
-      "next_experiment": "Reproduce retained process/cache protocol then add independent fresh-process measurements, splitting identity/compilation/first checked result. Do not extrapolate component savings. 2026-11-09: Related first add call with fresh caches remains9.74\u201312.53s on current installed modes; excludes import/data setup,only2observations per arm. Standalone exact toolchain identity4.651s is a separate CPU process and must not be subtracted as a measured public-call share. Inventory profiles/concurrency samples in installed-current-comparison-20261109-native-access;full-byte contract preserved,default unchanged."
+      "next_experiment": "Reproduce retained process/cache protocol then add independent fresh-process measurements, splitting identity/compilation/first checked result. Do not extrapolate component savings. 2026-11-09: Related first add call with fresh caches remains9.74–12.53s on current installed modes; excludes import/data setup,only2observations per arm. Standalone exact toolchain identity4.651s is a separate CPU process and must not be subtracted as a measured public-call share. Inventory profiles/concurrency samples in installed-current-comparison-20261109-native-access;full-byte contract preserved,default unchanged."
     },
     {
       "id": "cold/native/compiled_mlp",
@@ -719,8 +731,12 @@
     },
     {
       "id": "external/triangle_attention",
-      "state": "open",
-      "next_experiment": "2026-11-07 fresh kernels emitted from installed candidate pass finite opt-in full-layer reverse AD and six SGD updates per orientation through external Reactant/PJRT custom calls:41gradientarrays,maxabs1.1920928955078125e-07. Portable training companion verified after extraction. Evidence training-integration-20261107/current-run-002 and CURRENT-COMPANION.json. Scope Float32 N32,D32,H2,B1, process-local explicit hook; no general arbitrary-custom-call AD, higher-order/tail/mixed-precision/performance qualification. GPU hardware M1/M5 untested as user-directed exclusions. Remains open for wider declared row scope."
+      "state": "evidence_ready",
+      "next_experiment": "Both current hosted wheels passed 12 finite external forward configurations at two poisons, with native reporter/training and the unchanged fork evidence separately scoped. Covers the recorded fp16/fp32 width, stride and query-tail combinations on M4 Max.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/external--triangle_attention.json",
+        "sha256": "0059893d1109f226f4d057a8ddc3635e25dd25726109ea1fc80985cbd2a4e7ed"
+      }
     },
     {
       "id": "external/metal_pipeline",
@@ -729,36 +745,56 @@
     },
     {
       "id": "family/dot_and_epilogues",
-      "state": "open",
-      "next_experiment": "Exercise rectangular/grouped/batched dot, layouts, K tails, narrow types, epilogues and chained operations; compare admissible local and MLIR alternatives. Nov 29 local source candidate restores the uniform signed int8 pair, zero accumulator and plain dense int32 output with an int32-representable sum. The constant-dot tests cover atomic/print and conditional-store refusals. For fused matmul softmax/epilogue, the census mutations cover atomic add, CAS and extra store. Separate source tests cover volatile loads used by the dot and unused volatile reads. The generic print policy and broader family coverage remain separate. See astra-carried-items-20261129/integer-dot. Installed successor qualification and broader family coverage remain outstanding."
+      "state": "evidence_ready",
+      "next_experiment": "Both default wheels cover the mapped dot and epilogue idioms. Separate opt-in wheels built from this hosted sdist with an extension-enabled Triton provider executed single-program dense FP32 dot through C++/MLIR and Python/MSL on this M4 Max.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/family--dot_and_epilogues.json",
+        "sha256": "3177c50f84beda5413f51fe9a851f81e0e8a83d68cf805d4236e241a75c9de77"
+      }
     },
     {
       "id": "family/reductions_and_indexing",
-      "state": "open",
-      "next_experiment": "Exercise reductions, scans, gather/scatter, offsets, aliases, integer-width and ordered-combiner semantics."
+      "state": "evidence_ready",
+      "next_experiment": "Hosted reduction and indexing witnesses on each wheel: 16,601 passes and 71 enumerated skips, with positive numeric cases and source-address limitations as documented.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/family--reductions_and_indexing.json",
+        "sha256": "45b9eadae45e06382555a05fc9186a1d42c5fcf13160b323c443cb8166150484"
+      }
     },
     {
       "id": "family/attention_training_decode",
-      "state": "open",
-      "next_experiment": "Exercise dense/biased/varlen/decode/MLA/KDA and backward saved outputs; diagnose scratch/barriers/source-block rounding/layouts."
+      "state": "evidence_ready",
+      "next_experiment": "Hosted attention, training and decode family on each wheel: 10,354 passes, two enumerated skips and the independently recounted positive computation witnesses.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/family--attention_training_decode.json",
+        "sha256": "c3bb9feec039e8b90c72fd7c82fc79471cf649230165824002218b3177417780"
+      }
     },
     {
       "id": "framework/inductor_training",
-      "state": "open",
-      "next_experiment": "Current candidate passes full existing Torch model/training suite, including CNN/transformer gradients and 8-step optimizer loops, on both installed wheel modes; see /Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/release-candidate-integration-20261103/RESULTS.json. Warm/cold matched performance remains separate."
+      "state": "evidence_ready",
+      "next_experiment": "Both hosted wheels passed the 57 mapped framework cases across the base suite and three supplemental ResNet calls per mode with the pinned torchvision/Pillow overlay. Forward correctness and benchmark-completion-only limits are recorded in the independent review.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/framework--inductor_training.json",
+        "sha256": "8480fe22b0f5329b164e1c3357779978431bed58d0a27b5bb14c91e3c24c7406"
+      }
     },
     {
       "id": "framework/mlx",
-      "state": "open",
-      "next_experiment": "Installed MLX extraction/binding/execution tests pass on both 0.4.0rc1 modes with MLX 0.32.0; public suites have no skips. See /Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/release-candidate-integration-20261103/RESULTS.json. Performance and wider matrix remain separate."
+      "state": "evidence_ready",
+      "next_experiment": "Both hosted wheels passed all 86 mapped MLX tests and 79 public tests. Read the provider and fallback scopes in the independent review.",
+      "receipt": {
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/framework--mlx.json",
+        "sha256": "139edfa9e602a699e755abf42c3abb68fe96dcf1b8a863089046d58ddb5b5005"
+      }
     },
     {
       "id": "artifact/native_and_pure",
       "state": "evidence_ready",
-      "next_experiment": "2026-11-30: receipt issued on Blake's go for the hosted wheels of 7b45026 (run 46476257710; native ea205a0f..., pure 01e3d336...; digest f4b95a62...), lane hosted-7b45026-qualification-20261130 produced by Astra, independent read by Claude Opus 5.5 (REVIEW.txt in hosted-7b45026-artifact-receipt-20261130). Installed on CPython 3.14.4, one M4 Max: native 33,343 passed / 143 skipped, pure 32,998 / 488, 0 failed; all 33,486 source nodes accounted for; 108 nodes new since 38eca28 all pass; upstream on native 5,780 / 3,562 / 0, per node equal to source; reporter 96 rows and training 41 arrays, 12 steps (native wheel only). Conditions: workflows native only; shadowed older backend in the reused dependency site, unrecorded children unobserved; the installed suite inherits the real HOME (the test_disasm skip-to-pass is from a cached metallib and is not evidence about these wheels); native input gate accepted by an allowlist pinned before the run; source-baseline native helpers locally built; sdist hash-checked only; no timing credit, both small IEEE matmul rows open. This artifact result closes no general release obligation. Prior receipts preserved: hosted-38eca28-artifact-receipt-20261129 (97ca9fa6..., valid for those wheels only, which are not release candidates), fable-final-qualification-2-20261114 (1c1b97a4...), formatted-installed-qualification-20261110 (88a5038a...).",
+      "next_experiment": "Both exact hosted installs match their wheels and preserve prior passing nodes. Native upstream, reporter and training, plus the scope and dependency caveats, are independently recounted.",
       "receipt": {
-        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/hosted-7b45026-artifact-receipt-20261130/ARTIFACT-RECEIPT.json",
-        "sha256": "23212ef9bbc14017ef6d00bed49145ff02becec13d9f1806784089027317a5c3"
+        "path": "/Users/bledden/Documents/triton-validation-evidence/2026-09-19-0.4.0-start/astra-row-evidence-2acb5a1-20261203/receipts/artifact--native_and_pure.json",
+        "sha256": "3be65081a09238753aeaf359ae9104fa525fb2096cc2d991783b1bd1db847d5f"
       }
     },
     {
