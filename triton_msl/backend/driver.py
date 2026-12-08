@@ -748,7 +748,9 @@ class MetalUtils:
     @property
     def command_queue(self):
         if self._command_queue is None:
-            self._command_queue = self.device.newCommandQueue()
+            from triton_msl import _metal_owned
+
+            self._command_queue = _metal_owned.command_queue(self.device)
         return self._command_queue
 
     @property
@@ -806,16 +808,18 @@ class MetalUtils:
 
     def _load_library(self, name, kernel, url):
         """``load_binary`` for a library file at ``url``; ``kernel`` is what the caller passed."""
-        library, error = self.device.newLibraryWithURL_error_(url, None)
+        from triton_msl import _metal_owned
+
+        library, error = _metal_owned.library_with_url(self.device, url)
         if error is not None:
             raise RuntimeError(f"Failed to load metallib: {error}")
 
-        function = library.newFunctionWithName_(name)
+        function = _metal_owned.function_with_name(library, name)
         if function is None:
             available = [library.functionNames().objectAtIndex_(i) for i in range(library.functionNames().count())]
             raise RuntimeError(f"Kernel '{name}' not found in metallib. Available: {available}")
 
-        pipeline_state, error = self.device.newComputePipelineStateWithFunction_error_(function, None)
+        pipeline_state, error = _metal_owned.compute_pipeline_state(self.device, function)
         if error is not None:
             # Free-form diagnostics (including "internal error" or "exceeds")
             # do not prove resource exhaustion. Translating them would let the
@@ -838,9 +842,9 @@ class MetalUtils:
         # (newFunctionWithName_ returns None when absent).
         direct_pipeline = None
         try:
-            direct_fn = library.newFunctionWithName_(name + "__mmdirect")
+            direct_fn = _metal_owned.function_with_name(library, name + "__mmdirect")
             if direct_fn is not None:
-                direct_ps, derr = self.device.newComputePipelineStateWithFunction_error_(direct_fn, None)
+                direct_ps, derr = _metal_owned.compute_pipeline_state(self.device, direct_fn)
                 if derr is None and direct_ps is not None:
                     direct_pipeline = direct_ps
         except Exception:
@@ -917,7 +921,7 @@ class MetalUtils:
         import ctypes
         import Metal
 
-        from triton_msl import _metal_buffers
+        from triton_msl import _metal_owned as _metal_buffers
 
         # Wrap pointer as a sized ctypes array naming the memory to wrap.
         src = (ctypes.c_char * nbytes).from_address(ptr)
@@ -930,7 +934,7 @@ class MetalUtils:
         """Allocate a new Metal buffer."""
         import Metal
 
-        from triton_msl import _metal_buffers
+        from triton_msl import _metal_owned as _metal_buffers
 
         buf = _metal_buffers.with_length(self.device, nbytes, Metal.MTLResourceStorageModeShared)
         if buf is None:
@@ -941,7 +945,7 @@ class MetalUtils:
         """Create a Metal buffer by copying data (single-copy via Metal API)."""
         import Metal
 
-        from triton_msl import _metal_buffers
+        from triton_msl import _metal_owned as _metal_buffers
 
         buf = _metal_buffers.with_bytes(self.device, data, nbytes, Metal.MTLResourceStorageModeShared)
         if buf is None:

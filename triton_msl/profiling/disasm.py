@@ -109,7 +109,9 @@ def serialize_native_archive(device, function, out_path: str) -> Optional[str]:
         from Foundation import NSURL
 
         desc = Metal.MTLBinaryArchiveDescriptor.alloc().init()
-        archive, err = device.newBinaryArchiveWithDescriptor_error_(desc, None)
+        from triton_msl import _metal_owned
+
+        archive, err = _metal_owned.binary_archive(device, desc)
         if archive is None:
             return None
         cpd = Metal.MTLComputePipelineDescriptor.alloc().init()

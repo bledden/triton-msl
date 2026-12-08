@@ -143,7 +143,9 @@ class MetalBenchmark:
         import Metal
 
         self.device = Metal.MTLCreateSystemDefaultDevice()
-        self.queue = self.device.newCommandQueue()
+        from triton_msl import _metal_owned
+
+        self.queue = _metal_owned.command_queue(self.device)
 
     def time_kernel(self, pipeline, buffers, n_elements, block_size=256, warmup=10, rep=100):
         """Time a compute kernel dispatch using GPU timestamps.

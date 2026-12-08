@@ -254,7 +254,7 @@ def test_a_wrapper_dropped_before_the_command_finishes_still_delivers_the_result
 
 
 def test_wrapping_more_bytes_than_the_view_holds_is_refused(utils):
-    from triton_msl import _metal_buffers
+    from triton_msl import _metal_owned as _metal_buffers
 
     memory, address = backing(PAGE_SIZE)
     view = (ctypes.c_char * PAGE_SIZE).from_address(address)

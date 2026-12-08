@@ -18,7 +18,7 @@ import ctypes
 import mmap
 from collections import defaultdict, OrderedDict
 
-from triton_msl import _metal_buffers
+from triton_msl import _metal_owned as _metal_buffers
 
 
 # ARM64 page size

@@ -1,4 +1,4 @@
-"""Create Metal buffers whose only owner is the Python proxy.
+"""Create Metal objects whose only owner is the Python proxy.
 
 ``-[MTLDevice newBuffer...]`` returns a reference its caller owns. PyObjC before
 13.0 treats that return as borrowed and retains it again, so dropping the proxy
@@ -13,8 +13,11 @@ pointer, which takes a reference of its own; and release the caller's. The
 proxy is then the single owner on every PyObjC version, and Metal's command
 buffer keeps what it binds for as long as a command may use it.
 
-A device that is not an Objective-C object (a substitute supplied by a caller
-or a test) is called through its own methods, as before.
+The same holds for the other objects the backend makes with ``new`` methods:
+the command queue, and each kernel's library, function and pipeline state.
+
+A device or library that is not an Objective-C object (a substitute supplied
+by a caller or a test) is called through its own methods, as before.
 """
 
 import ctypes
@@ -96,3 +99,77 @@ def with_bytes(device, data, nbytes, options):
     if len(source) < nbytes:
         raise ValueError(f"Metal buffer data holds {len(source)} bytes, fewer than the {nbytes} requested")
     return _adopt(objc, release, send(objc.pyobjc_id(device), selector, source, nbytes, options))
+
+
+_object_senders = {}
+
+
+def _object_send(selector, arguments):
+    """``objc_msgSend`` for a selector whose arguments are all object or pointer sized."""
+    key = (selector, arguments)
+    found = _object_senders.get(key)
+    if found is None:
+        lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        lib.sel_registerName.restype = ctypes.c_void_p
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+        pointer = ctypes.c_void_p
+        prototype = ctypes.CFUNCTYPE(pointer, pointer, pointer, *([pointer] * arguments))
+        found = _object_senders[key] = (prototype(("objc_msgSend", lib)), lib.sel_registerName(selector))
+    return found
+
+
+def _new(target, selector, *arguments):
+    """Send a ``new`` selector taking Objective-C objects; the proxy returned is the sole owner."""
+    objc, release = (_runtime or _load())[:2]
+    if not isinstance(target, objc.objc_object):
+        return getattr(target, selector.decode().replace(":", "_"))(*arguments)
+    send, name = _object_send(selector, len(arguments))
+    # ``arguments`` keeps every proxy alive across the call.
+    return _adopt(objc, release, send(objc.pyobjc_id(target), name, *[objc.pyobjc_id(a) for a in arguments]))
+
+
+def _new_with_error(target, selector, argument):
+    """Send ``new...:error:``; returns ``(object or None, NSError or None)`` as the bridge does."""
+    objc, release = (_runtime or _load())[:2]
+    if not isinstance(target, objc.objc_object):
+        return getattr(target, selector.decode().replace(":", "_"))(argument, None)
+    send, name = _object_send(selector, 2)
+    failure = ctypes.c_void_p()
+    # The error comes back autoreleased: take the proxy's reference before the pool drains.
+    with objc.autorelease_pool():
+        created = _adopt(
+            objc, release, send(objc.pyobjc_id(target), name, objc.pyobjc_id(argument), ctypes.addressof(failure))
+        )
+        error = objc.objc_object(c_void_p=failure) if failure.value else None
+    return created, error
+
+
+def command_queue(device):
+    """``newCommandQueue``."""
+    return _new(device, b"newCommandQueue")
+
+
+def library_with_url(device, url):
+    """``newLibraryWithURL:error:``."""
+    return _new_with_error(device, b"newLibraryWithURL:error:", url)
+
+
+def function_with_name(library, name):
+    """``newFunctionWithName:``; ``None`` when the library has no such function."""
+    objc = (_runtime or _load())[0]
+    if not isinstance(library, objc.objc_object):
+        return library.newFunctionWithName_(name)
+    import Foundation
+
+    # A Python str crosses the bridge as a new NSString; here it must be one already.
+    return _new(library, b"newFunctionWithName:", Foundation.NSString.stringWithString_(name).nsstring())
+
+
+def compute_pipeline_state(device, function):
+    """``newComputePipelineStateWithFunction:error:``."""
+    return _new_with_error(device, b"newComputePipelineStateWithFunction:error:", function)
+
+
+def binary_archive(device, descriptor):
+    """``newBinaryArchiveWithDescriptor:error:``."""
+    return _new_with_error(device, b"newBinaryArchiveWithDescriptor:error:", descriptor)

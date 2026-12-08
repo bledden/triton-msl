@@ -135,6 +135,8 @@ def _probe_metal_compiler(*, max_version: str = "4.1") -> Optional[str]:
         import Metal, Foundation
     except ImportError:
         return None
+    from triton_msl import _metal_owned
+
     device = Metal.MTLCreateSystemDefaultDevice()
     if device is None:
         return None
@@ -171,13 +173,13 @@ def _probe_metal_compiler(*, max_version: str = "4.1") -> Optional[str]:
             )
             # Steps 3/4: qualify the selected standard through pipeline creation.
             url = Foundation.NSURL.fileURLWithPath_(lib_path)
-            lib, error = device.newLibraryWithURL_error_(url, None)
+            lib, error = _metal_owned.library_with_url(device, url)
             if error is not None or lib is None:
                 continue
-            function = lib.newFunctionWithName_("_probe")
+            function = _metal_owned.function_with_name(lib, "_probe")
             if function is None:
                 continue
-            pipeline, error = device.newComputePipelineStateWithFunction_error_(function, None)
+            pipeline, error = _metal_owned.compute_pipeline_state(device, function)
             if error is not None or pipeline is None:
                 continue
             return ver

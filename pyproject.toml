@@ -36,9 +36,9 @@ classifiers = [
 # PyObjC before 13.0 over-retains every object a Metal `new...` method returns
 # (ronaldoussoren/pyobjc#690), and 13.0 is the first fixed release: no 12.x
 # release carries the fix. 13.x needs Python 3.11, so Python 3.10 keeps the
-# older bridge; there the backend's buffers take explicit ownership
-# (triton_msl/_metal_buffers.py) and a dropped kernel still leaves its small
-# library and pipeline objects behind.
+# older bridge. The backend does not depend on the bridge for this on any
+# version: every Metal object it creates with a `new` method takes explicit
+# ownership (triton_msl/_metal_owned.py).
 dependencies = [
     "pyobjc-core>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
     "pyobjc-framework-Metal>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
