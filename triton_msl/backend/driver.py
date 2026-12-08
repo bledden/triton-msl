@@ -870,36 +870,42 @@ class MetalUtils:
             sync: if True, wait for completion immediately.
         """
         import Metal
+        import objc
 
         from ._host_dispatch import RetainedBuffers
 
         lease = buffers.lease if isinstance(buffers, RetainedBuffers) else None
         if lease is not None:
             lease.stage = "encoding"
-        command_buffer = self.command_queue.commandBuffer()
-        if lease is not None:
-            lease.command = command_buffer
-        encoder = command_buffer.computeCommandEncoder()
-        encoder.setComputePipelineState_(pipeline_state)
+        # The command buffer and encoder come back autoreleased, and a Python
+        # thread has no pool that drains: without this one each launch kept
+        # both for the life of the process. Proxies that outlive the block
+        # (the lease's command) hold their own reference.
+        with objc.autorelease_pool():
+            command_buffer = self.command_queue.commandBuffer()
+            if lease is not None:
+                lease.command = command_buffer
+            encoder = command_buffer.computeCommandEncoder()
+            encoder.setComputePipelineState_(pipeline_state)
 
-        for i, (buf, offset) in enumerate(buffers):
-            encoder.setBuffer_offset_atIndex_(buf, offset, i)
+            for i, (buf, offset) in enumerate(buffers):
+                encoder.setBuffer_offset_atIndex_(buf, offset, i)
 
-        grid_size = Metal.MTLSizeMake(*grid)
-        tg_size = Metal.MTLSizeMake(*threadgroup_size)
-        encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid_size, tg_size)
-        encoder.endEncoding()
-        if lease is not None:
-            # commit may enqueue before the Python/ObjC call raises.
-            lease.stage = "submission_attempted"
-        command_buffer.commit()
+            grid_size = Metal.MTLSizeMake(*grid)
+            tg_size = Metal.MTLSizeMake(*threadgroup_size)
+            encoder.dispatchThreadgroups_threadsPerThreadgroup_(grid_size, tg_size)
+            encoder.endEncoding()
+            if lease is not None:
+                # commit may enqueue before the Python/ObjC call raises.
+                lease.stage = "submission_attempted"
+            command_buffer.commit()
 
-        if sync:
-            command_buffer.waitUntilCompleted()
-            status = command_buffer.status()
-            if status == Metal.MTLCommandBufferStatusError:
-                error = command_buffer.error()
-                raise RuntimeError(f"Metal kernel execution failed: {error}")
+            if sync:
+                command_buffer.waitUntilCompleted()
+                status = command_buffer.status()
+                if status == Metal.MTLCommandBufferStatusError:
+                    error = command_buffer.error()
+                    raise RuntimeError(f"Metal kernel execution failed: {error}")
 
     def make_buffer_from_ptr(self, ptr, nbytes):
         """Create a Metal buffer wrapping an existing pointer (zero-copy UMA).
