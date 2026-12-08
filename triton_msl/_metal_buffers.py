@@ -73,6 +73,9 @@ def no_copy(device, view, nbytes, options):
     objc, release, (send, selector), _, _ = _runtime or _load()
     if not isinstance(device, objc.objc_object):
         return device.newBufferWithBytesNoCopy_length_options_deallocator_(view, nbytes, options, None)
+    if ctypes.sizeof(view) < nbytes:
+        # The bridge checked this from the buffer it was handed; the raw call cannot.
+        raise ValueError(f"cannot wrap {nbytes} bytes of a {ctypes.sizeof(view)}-byte view")
     return _adopt(objc, release, send(objc.pyobjc_id(device), selector, ctypes.addressof(view), nbytes, options, None))
 
 
@@ -89,7 +92,7 @@ def with_bytes(device, data, nbytes, options):
     objc, release, _, _, (send, selector) = _runtime or _load()
     if not isinstance(device, objc.objc_object):
         return device.newBufferWithBytes_length_options_(data, nbytes, options)
-    source = data if type(data) is bytes else bytes(data)
+    source = data if type(data) is bytes else memoryview(data).tobytes()
     if len(source) < nbytes:
         raise ValueError(f"Metal buffer data holds {len(source)} bytes, fewer than the {nbytes} requested")
     return _adopt(objc, release, send(objc.pyobjc_id(device), selector, source, nbytes, options))

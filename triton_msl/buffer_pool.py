@@ -106,7 +106,8 @@ class MetalBufferPool:
         if len(free_list) < self._max_per_class:
             free_list.append((metal_buf, aligned_mem))
         else:
-            # Pool is full for this size class — let it be GC'd
+            # Pool is full for this size class. The wrapper is freed when the
+            # caller's last reference goes; nothing may read it after this.
             aligned_mem.close()
 
     def acquire_scalar(self, nbytes):

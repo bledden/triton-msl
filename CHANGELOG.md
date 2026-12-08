@@ -15,8 +15,8 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   allocation. 0.3.0 behaves the same way. Buffers are now created with explicit
   ownership on every PyObjC version, and Python 3.11 and later require PyObjC
   13.0, the first release with the bridge fixed. Python 3.10 cannot install it;
-  there a kernel that is dropped still leaves its library and pipeline objects
-  (about 20 KB each) behind.
+  there a kernel that is dropped still leaves its library, function and
+  pipeline objects behind (about 20 KB per kernel).
 - Drain Metal's autoreleased command objects after each host launch. A launch
   on CPU tensors, or with `TRITON_MSL_COMPILE_SHADER=0`, kept its command buffer
   and encoder for the life of the process, about 1.9 KB of memory per launch.

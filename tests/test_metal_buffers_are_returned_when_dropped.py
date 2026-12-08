@@ -189,7 +189,12 @@ def test_repeated_cpu_tensor_launches_do_not_accumulate_device_allocation(utils,
 
 
 def test_a_wrapper_dropped_before_the_command_finishes_still_delivers_the_result(utils):
-    """Metal's command buffer keeps what it binds; the caller's memory outlives the command here."""
+    """Metal's own contract, which the fix leans on: a command buffer keeps what it binds.
+
+    This builds its command the way ``MetalUtils.launch`` does (``commandBuffer``, retained
+    references); ``tests/test_host_launch_releases_its_command.py`` and the host lifetime tests
+    hand the product a queue that offers only that constructor.
+    """
     import Metal
 
     n = 1 << 18
@@ -246,3 +251,26 @@ def test_a_wrapper_dropped_before_the_command_finishes_still_delivers_the_result
         command.waitUntilCompleted()
         assert command.status() == Metal.MTLCommandBufferStatusCompleted
         assert torch.equal(out, want)
+
+
+def test_wrapping_more_bytes_than_the_view_holds_is_refused(utils):
+    from triton_msl import _metal_buffers
+
+    memory, address = backing(PAGE_SIZE)
+    view = (ctypes.c_char * PAGE_SIZE).from_address(address)
+    with pytest.raises(ValueError, match="cannot wrap"):
+        _metal_buffers.no_copy(utils.device, view, 2 * PAGE_SIZE, 0)
+    del view
+    memory.close()
+
+
+@pytest.mark.parametrize("data", [5, b"ab"], ids=["an integer", "too few bytes"])
+def test_buffer_data_must_hold_the_requested_bytes(utils, data):
+    with pytest.raises((TypeError, ValueError)):
+        utils.make_buffer_with_data(data, 4)
+
+
+def test_buffer_data_may_be_any_bytes_like_object(utils):
+    buffer = utils.make_buffer_with_data(bytearray(b"\x00\x01\x02\x03"), 4)
+    assert bytes(buffer.contents().as_buffer(4)) == b"\x00\x01\x02\x03"
+    assert int(buffer.retainCount()) == 1
