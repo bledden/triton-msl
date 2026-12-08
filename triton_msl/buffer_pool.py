@@ -18,6 +18,8 @@ import ctypes
 import mmap
 from collections import defaultdict, OrderedDict
 
+from triton_msl import _metal_buffers
+
 
 # ARM64 page size
 PAGE_SIZE = 16384
@@ -80,19 +82,14 @@ class MetalBufferPool:
         # Wrap with newBufferWithBytesNoCopy (zero-copy)
         import Metal
 
-        metal_buf = self._device.newBufferWithBytesNoCopy_length_options_deallocator_(
-            buf_from_mem,
-            size_class,
-            Metal.MTLResourceStorageModeShared,
-            None,
-        )
+        metal_buf = _metal_buffers.no_copy(self._device, buf_from_mem, size_class, Metal.MTLResourceStorageModeShared)
         if metal_buf is None:
             # Fallback: allocate via Metal API (loses zero-copy benefit)
             # from_buffer exports the mapping; release that view before closing
             # it, otherwise cleanup raises BufferError and bypasses fallback.
             del buf_from_mem
             aligned_mem.close()
-            metal_buf = self._device.newBufferWithLength_options_(size_class, Metal.MTLResourceStorageModeShared)
+            metal_buf = _metal_buffers.with_length(self._device, size_class, Metal.MTLResourceStorageModeShared)
             if metal_buf is None:
                 raise MemoryError(f"Metal buffer allocation failed for {size_class} bytes")
             return metal_buf, None, size_class
@@ -123,7 +120,7 @@ class MetalBufferPool:
 
         import Metal
 
-        buf = self._device.newBufferWithLength_options_(max(nbytes, 4), Metal.MTLResourceStorageModeShared)
+        buf = _metal_buffers.with_length(self._device, max(nbytes, 4), Metal.MTLResourceStorageModeShared)
         if buf is None:
             raise MemoryError(f"Metal scalar buffer allocation failed for {max(nbytes, 4)} bytes")
         return buf

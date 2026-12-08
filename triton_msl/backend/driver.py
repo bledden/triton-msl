@@ -904,20 +904,18 @@ class MetalUtils:
     def make_buffer_from_ptr(self, ptr, nbytes):
         """Create a Metal buffer wrapping an existing pointer (zero-copy UMA).
 
-        Uses a ctypes array (not c_void_p) so PyObjC can validate the
-        buffer size for newBufferWithBytesNoCopy.
+        The Python proxy is the buffer's only owner (see ``_metal_buffers``):
+        Metal counts it until the proxy and any command that binds it are gone.
+        The caller keeps the memory alive for at least that long.
         """
         import ctypes
         import Metal
 
-        # Wrap pointer as a sized ctypes array so PyObjC accepts it.
+        from triton_msl import _metal_buffers
+
+        # Wrap pointer as a sized ctypes array naming the memory to wrap.
         src = (ctypes.c_char * nbytes).from_address(ptr)
-        buf = self.device.newBufferWithBytesNoCopy_length_options_deallocator_(
-            src,
-            nbytes,
-            Metal.MTLResourceStorageModeShared,
-            None,
-        )
+        buf = _metal_buffers.no_copy(self.device, src, nbytes, Metal.MTLResourceStorageModeShared)
         if buf is None:
             raise RuntimeError(f"Failed to create Metal buffer from pointer {ptr:#x} ({nbytes} bytes)")
         return buf
@@ -926,7 +924,9 @@ class MetalUtils:
         """Allocate a new Metal buffer."""
         import Metal
 
-        buf = self.device.newBufferWithLength_options_(nbytes, Metal.MTLResourceStorageModeShared)
+        from triton_msl import _metal_buffers
+
+        buf = _metal_buffers.with_length(self.device, nbytes, Metal.MTLResourceStorageModeShared)
         if buf is None:
             raise RuntimeError(f"Failed to allocate Metal buffer ({nbytes} bytes)")
         return buf
@@ -935,7 +935,9 @@ class MetalUtils:
         """Create a Metal buffer by copying data (single-copy via Metal API)."""
         import Metal
 
-        buf = self.device.newBufferWithBytes_length_options_(data, nbytes, Metal.MTLResourceStorageModeShared)
+        from triton_msl import _metal_buffers
+
+        buf = _metal_buffers.with_bytes(self.device, data, nbytes, Metal.MTLResourceStorageModeShared)
         if buf is None:
             raise RuntimeError(f"Failed to create Metal buffer with data ({nbytes} bytes)")
         return buf

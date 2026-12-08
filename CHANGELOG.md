@@ -6,6 +6,17 @@ Compatibility and safety update. It runs on the Xcode 27 toolchain, which the
 published 0.3.0 refuses, and fixes defects found in 0.3.0. No general speedup is
 claimed. The user guide is `docs/releases/0.4.0.md`.
 
+- Return a Metal buffer to the device when the backend drops it. Under PyObjC
+  before 13.0 every buffer the backend created kept one reference nothing
+  released (ronaldoussoren/pyobjc#690). A kernel launched on page-aligned CPU
+  tensors wraps each operand on every call, so the device's allocation count
+  grew by the wrapped bytes per launch; results stayed correct, and after enough
+  launches PyTorch reported "MPS backend out of memory" for its own next
+  allocation. 0.3.0 behaves the same way. Buffers are now created with explicit
+  ownership on every PyObjC version, and Python 3.11 and later require PyObjC
+  13.0, the first release with the bridge fixed. Python 3.10 cannot install it;
+  there a kernel that is dropped still leaves its library and pipeline objects
+  (about 20 KB each) behind.
 - Restore dense uniform signed int8 constant dots with a zero accumulator, an
   int32-representable exact sum and an int32 store. Compute the uniform sum in
   integer arithmetic; retain refusal for other integer types, overflow, casts to
