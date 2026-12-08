@@ -52,6 +52,10 @@ def _isolated_snapshot(monkeypatch, foreign=None):
     spec = importlib.util.spec_from_file_location("isolated_environment_recognition", environment.__file__)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if not environment._standard and foreign is None:
+        # Without frozen os code to recognise (Python 3.10) the backend reads the live mapping and never
+        # admits a snapshot, so there is no admitted state for these tests to revoke.
+        pytest.skip("this interpreter does not admit environment snapshots")
     return module, private, functions
 
 
@@ -246,7 +250,7 @@ def test_custom_mapping_and_getter_keep_live_semantics(monkeypatch):
     finally:
         # monkeypatch restores an inherited bound method as an instance attr.
         # Restore absence too, or the next class-level witness sees nothing.
-        if not owned_get:
+        if not owned_get and "get" in vars(original):
             delattr(original, "get")
 
 

@@ -4,9 +4,14 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+if sys.version_info < (3, 11):
+    # The promotion tooling reads pyproject.toml with tomllib and runs on the release interpreter only.
+    raise unittest.SkipTest("scripts/hosted_artifacts.py requires Python 3.11+")
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("hosted_artifacts", ROOT / "scripts/hosted_artifacts.py")

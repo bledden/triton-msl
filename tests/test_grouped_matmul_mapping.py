@@ -172,6 +172,9 @@ def test_grouped_route_observer_records_shadowed_singleton_cpu(monkeypatch, rout
         # the looked-up bound method as an instance attribute.
         for owner, method in ((utils, "launch"), (runtime, "dispatch")):
             previous.setattr(owner, method, getattr(owner, method))
+    for owner, method in ((utils, "launch"), (runtime, "dispatch")):
+        # Newer pytest removes the instance attribute on undo; leave the same shadow by hand.
+        vars(owner).setdefault(method, getattr(owner, method))
     assert "launch" in vars(utils) and "dispatch" in vars(runtime)
     host, direct, launchers, observed_runtime = _observe_grouped_routes(monkeypatch)
     assert observed_runtime is runtime and not host and not direct and not launchers

@@ -158,7 +158,10 @@ def test_cleanup_attempts_all_entries_and_preserves_primary_failure(active):
             finally:
                 driver._release_host_pool_buffers(pool, entries)
         assert raised.value is primary
-        assert primary.__notes__ == ["Host buffer cleanup also failed: cleanup failure"]
+        if hasattr(primary, "add_note"):
+            assert primary.__notes__ == ["Host buffer cleanup also failed: cleanup failure"]
+        else:  # Python 3.10 has no exception notes; the primary failure is still the one raised.
+            assert not hasattr(primary, "__notes__")
     else:
         with pytest.raises(RuntimeError) as raised:
             driver._release_host_pool_buffers(pool, entries)

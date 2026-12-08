@@ -8,8 +8,11 @@ from the source text with ``ast`` and executed in an isolated namespace.
 
 import ast
 from pathlib import Path
+import sys
 
 import pytest
+
+needs_notes = pytest.mark.skipif(not hasattr(BaseException, "add_note"), reason="exception notes are Python 3.11+")
 
 from triton_msl.backend import _pipeline_ownership as ownership
 
@@ -54,6 +57,7 @@ def _entries():
     return [(object(), object(), 4), ("scalar", object(), 8), (object(), object(), 16)]
 
 
+@needs_notes
 def test_active_error_with_add_note_records_every_cleanup_failure():
     primary = ValueError("primary")
     pool = Pool([RuntimeError("first"), None, RuntimeError("third")])
@@ -146,6 +150,7 @@ def _bind(registry, primary):
     assert index == {}
 
 
+@needs_notes
 def test_pipeline_rollback_failure_is_noted_when_add_note_exists():
     primary = LookupError("publication")
     _bind(_FailingRollback(), primary)
@@ -258,6 +263,7 @@ def test_package_source_avoids_python_311_only_names_and_syntax():
     assert found == []
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="the probe is written in Python 3.11 grammar, which 3.10 cannot parse")
 def test_scanner_detects_the_forms_it_guards(tmp_path):
     probe = tmp_path / "probe.py"
     probe.write_text(

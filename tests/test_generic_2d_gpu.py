@@ -161,6 +161,9 @@ def test_trace_records_live_routes_across_fixture_undo_cpu(monkeypatch, shadowed
             # the looked-up bound method as an instance attribute.
             for owner, name in ((runtime, "dispatch"), (utils, "launch")):
                 previous.setattr(owner, name, getattr(owner, name))
+        for owner, name in ((runtime, "dispatch"), (utils, "launch")):
+            # Newer pytest removes the instance attribute on undo; leave the same shadow by hand.
+            vars(owner).setdefault(name, getattr(owner, name))
         assert "dispatch" in vars(runtime) and "launch" in vars(utils)
 
     recordings = []

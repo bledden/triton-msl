@@ -4,6 +4,7 @@ import importlib.util
 import io
 from pathlib import Path
 import struct
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -19,6 +20,9 @@ SPEC.loader.exec_module(release)
 
 class ReleaseArtifacts(unittest.TestCase):
     def setUp(self):
+        if sys.version_info < (3, 11) and self._testMethodName != "test_wrong_platform_fails_before_build":
+            # inspect_bundle reads pyproject.toml with tomllib; build and check run on Python 3.11+ only.
+            self.skipTest("release_artifacts.inspect_bundle requires Python 3.11+")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.source = Path(self.tmp.name) / "source"

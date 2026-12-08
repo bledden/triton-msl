@@ -46,6 +46,7 @@ def load_probe(source, evidence, early=False):
     binary = evidence / (NAME + sysconfig.get_config_var("EXT_SUFFIX"))
     command = shlex.split(sysconfig.get_config_var("LDSHARED")) + [
         "-O2",
+        "-DNPY_TARGET_VERSION=NPY_1_22_API_VERSION",
         "-I" + sysconfig.get_path("include"),
         "-I" + np.get_include(),
         str(retained),

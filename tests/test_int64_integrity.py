@@ -65,7 +65,7 @@ def test_i64_compare_above_bit32():
 
 
 @requires_metal
-def test_i64_loop_bounds_refuse_not_hang():
+def test_i64_loop_bounds_refuse_not_hang(tmp_path):
     # i64 scf.for induction lowering does not terminate (test_for_iv hang).
     # Until implemented it must refuse loudly, not hang. Run in a subprocess
     # with a hard timeout so a regression cannot wedge the suite/GPU.
@@ -90,5 +90,10 @@ def test_i64_loop_bounds_refuse_not_hang():
     env = dict(os.environ, PYTHONPATH=os.getcwd())
     from tests.python_child import package_child_command
 
-    r = subprocess.run(package_child_command(code), capture_output=True, text=True, timeout=60, env=env)
+    # Triton reads a kernel's source from its file; before Python 3.13 a -c program has none.
+    command = package_child_command(code)
+    assert command[3] == "-c"
+    script = tmp_path / "child.py"
+    script.write_text(command[4])
+    r = subprocess.run(command[:3] + [str(script)], capture_output=True, text=True, timeout=60, env=env)
     assert "REFUSED" in r.stdout, f"stdout={r.stdout!r} stderr={r.stderr[-400:]!r}"
