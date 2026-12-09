@@ -16,6 +16,8 @@ nothing in the test reads a version.
 
 import gc
 import linecache
+import types
+import uuid
 import weakref
 
 import torch
@@ -26,11 +28,16 @@ from triton._C.libtriton import ir
 from triton_msl.backend import compiler
 
 
+# Triton creates a context only when it compiles. A constant no earlier run used
+# keeps these kernels out of any compile cache left on disk.
+_THIS_RUN = uuid.uuid4().int % 10**9
+
+
 def compile_and_drop(index, x, out):
     source = (
         "def body(X, O, N, BLOCK: tl.constexpr):\n"
         "    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)\n"
-        f"    tl.store(O + offs, tl.load(X + offs, offs < N, 0) * {index}.75 + 2.0, offs < N)\n"
+        f"    tl.store(O + offs, tl.load(X + offs, offs < N, 0) * {index}.75 + {_THIS_RUN}.0, offs < N)\n"
     )
     name = f"<dropped-context-kernel-{index}>"
     linecache.cache[name] = (len(source), None, source.splitlines(True), name)
@@ -89,6 +96,49 @@ def test_a_live_module_keeps_its_context_at_interpreter_exit():
     assert release.atexit is False, "emptying a live module's attributes at exit would free its context first"
 
 
-def test_an_object_without_weak_references_or_attributes_is_left_alone():
+def test_an_object_without_attributes_is_left_alone():
     compiler._release_attributes_with_module("not a module")
     compiler._release_attributes_with_module(None)
+
+
+class _NoWeakReferences:
+    __slots__ = ("__dict__",)
+
+
+def test_an_object_without_weak_references_is_left_alone_and_unmarked():
+    module = _NoWeakReferences()
+    module.context = object()
+    compiler._release_attributes_with_module(module)
+    assert list(vars(module)) == ["context"]
+
+
+def test_an_object_whose_attributes_are_not_a_plain_dictionary_is_left_alone():
+    registered = len(weakref.finalize._registry)
+    compiler._release_attributes_with_module(_Module)  # A class: its attributes are a read-only view.
+    assert type(vars(_Module)) is types.MappingProxyType and len(weakref.finalize._registry) == registered
+
+
+def test_every_stage_that_is_handed_a_module_registers_the_release(monkeypatch):
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import Language
+
+    for use_cpp in (False, True):
+        if use_cpp:
+            monkeypatch.setenv("TRITON_MSL_USE_CPP", "1")
+        else:
+            monkeypatch.delenv("TRITON_MSL_USE_CPP", raising=False)
+        seen = []
+        monkeypatch.setattr(compiler, "_release_attributes_with_module", seen.append)
+        for name in ("make_ttir", "make_ttgir", "make_msl"):
+            monkeypatch.setattr(
+                compiler.MetalBackend, name, staticmethod(lambda src, metadata, options: src), raising=True
+            )
+        monkeypatch.setattr(compiler.MetalBackend, "_cpp_load_failure", lambda self: None)
+        backend = compiler.MetalBackend(GPUTarget("metal", "apple-m", 64))
+        stages = {}
+        backend.add_stages(stages, backend.parse_options({}), Language.TRITON)
+        for name in ("ttir", "ttgir", "msl"):
+            module, metadata = _Module(), {}
+            stages[name](module, metadata)
+            assert seen[-1] is module, f"the {name} stage did not register the release (C++ route: {use_cpp})"
+        assert ("cpp_ttgir" in metadata) is use_cpp, "the C++ route's own msl stage must be the one exercised"

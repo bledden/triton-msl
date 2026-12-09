@@ -80,12 +80,17 @@ def _release_attributes_with_module(module):
     dictionary that deallocator never clears, so each compile left its whole
     context behind: about 690 KB per distinct kernel.
 
-    The attributes are emptied by a weak-reference callback, which pybind11 runs
-    after the module's C++ object has been destroyed. Emptying them earlier would
-    free a context its module still uses. For the same reason the callback is not
-    run at interpreter exit, when the module may still be alive. Where the
-    deallocator is correct the callback finds the same attributes it would have
-    cleared an instant later.
+    The attributes are emptied by a weak-reference callback, so never while the
+    module can still be reached. When the module is freed by its reference count,
+    pybind11 runs the callback after the module's C++ object has been destroyed.
+    The callback is not run at interpreter exit, when the module may still be
+    alive. Where the deallocator is correct the callback finds the same
+    attributes it would have cleared an instant later.
+
+    The registration holds the attribute dictionary. A module whose attributes
+    referred back to the module itself would therefore never be collected.
+    Triton sets only ``context``, which cannot refer to its module, and this
+    backend sets nothing on the module but the marker below.
     """
     try:
         attributes = vars(module)
@@ -593,7 +598,7 @@ class MetalBackend(BaseBackend):
                 # Generate MSL (primary path)
                 return MetalBackend.make_msl(src, metadata, options)
 
-            stages["msl"] = _msl_with_cpp
+            stages["msl"] = _module_stage(lambda src, metadata, _options: _msl_with_cpp(src, metadata), options)
             stages["metallib"] = _metallib_via_cpp
         else:
 

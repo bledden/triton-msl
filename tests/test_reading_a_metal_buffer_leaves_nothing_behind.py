@@ -65,7 +65,11 @@ def test_the_view_is_the_buffer_memory_and_is_writable(device):
     struct.pack_into("Q", view, 8, 0x1122334455667788)
     ctypes.memmove((ctypes.c_char * 4).from_buffer(view, 16), b"abcd", 4)
     seen = bytes(buffer.contents().as_buffer(64))
-    assert seen[:4] == b"\x01\x02\x03\x04" and seen[8:16] == struct.pack("Q", 0x1122334455667788) and seen[16:20] == b"abcd"
+    assert (
+        seen[:4] == b"\x01\x02\x03\x04"
+        and seen[8:16] == struct.pack("Q", 0x1122334455667788)
+        and seen[16:20] == b"abcd"
+    )
     assert int.from_bytes(_metal_owned.contents(buffer, 4), "little") == 0x04030201
     assert len(_metal_owned.contents(buffer, 16)) == 16
 
@@ -84,6 +88,12 @@ def test_a_view_longer_than_the_buffer_is_refused(device):
     buffer = _metal_owned.with_length(device, 64, Metal.MTLResourceStorageModeShared)
     with pytest.raises(ValueError, match="65 bytes of a 64-byte"):
         _metal_owned.contents(buffer, 65)
+
+
+def test_a_view_of_no_bytes_is_empty_and_writable(device):
+    buffer = _metal_owned.with_length(device, 64, Metal.MTLResourceStorageModeShared)
+    view = _metal_owned.contents(buffer, 0)
+    assert len(view) == 0 and not view.readonly and int.from_bytes(view, "little") == 0
 
 
 def test_a_substitute_buffer_is_read_through_its_own_methods():

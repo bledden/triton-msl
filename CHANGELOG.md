@@ -21,6 +21,9 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   PyTorch imported before Triton on Python 3.12 or later, each distinct kernel
   left its whole MLIR context behind, about 690 KB of process memory per
   kernel as measured on Python 3.14. 0.3.0 behaves the same way.
+- Read Metal buffer contents through a direct pointer. On PyObjC before 13,
+  each read through the bridge left one or two small Python objects behind,
+  two to five per host launch.
 - Drain Metal's autoreleased command objects after each host launch. A launch
   on CPU tensors, or with `TRITON_MSL_COMPILE_SHADER=0`, kept its command buffer
   and encoder for the life of the process, about 1.9 KB of memory per launch.
