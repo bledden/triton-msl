@@ -16,8 +16,11 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   function and pipeline objects, about 20 KB per kernel. 0.3.0 behaves the same
   way. Buffers, the command queue and each kernel's Metal objects are now
   created with explicit ownership on every PyObjC version, Python 3.10
-  included. Python 3.11 and later also require PyObjC 13.0, the first release
-  with the bridge fixed.
+  included. The PyObjC requirement is unchanged (10.0 or later).
+- Release Triton's compiler context when a compiled kernel is dropped. With
+  PyTorch imported before Triton on Python 3.12 or later, each distinct kernel
+  left its whole MLIR context behind, about 690 KB of process memory per
+  kernel as measured on Python 3.14. 0.3.0 behaves the same way.
 - Drain Metal's autoreleased command objects after each host launch. A launch
   on CPU tensors, or with `TRITON_MSL_COMPILE_SHADER=0`, kept its command buffer
   and encoder for the life of the process, about 1.9 KB of memory per launch.

@@ -1,0 +1,94 @@
+"""A kernel that has been compiled and dropped gives back Triton's compiler context.
+
+Triton attaches the MLIR context to its module object (``module.context = context``)
+so the context lives as long as the module. Both are pybind11 objects. When
+PyTorch is imported before Triton's binary and the two share one pybind11
+internals version, the shared base type's deallocator comes from PyTorch's
+pybind11, which does not release a module's attributes on Python 3.12+ (they live
+in a managed dictionary it never clears). The context then outlives every
+compile: about 690 KB of process memory per distinct kernel, measured on
+Python 3.14 with PyTorch 2.12.1.
+
+The witness is a weak reference to each context Triton creates. Whether the
+unfixed backend fails here depends on the installed Triton and PyTorch builds;
+nothing in the test reads a version.
+"""
+
+import gc
+import linecache
+import weakref
+
+import torch
+import triton
+import triton.language as tl
+from triton._C.libtriton import ir
+
+from triton_msl.backend import compiler
+
+
+def compile_and_drop(index, x, out):
+    source = (
+        "def body(X, O, N, BLOCK: tl.constexpr):\n"
+        "    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)\n"
+        f"    tl.store(O + offs, tl.load(X + offs, offs < N, 0) * {index}.75 + 2.0, offs < N)\n"
+    )
+    name = f"<dropped-context-kernel-{index}>"
+    linecache.cache[name] = (len(source), None, source.splitlines(True), name)
+    try:
+        scope = {"tl": tl}
+        exec(compile(source, name, "exec"), scope)
+        triton.jit(scope["body"]).warmup(x, out, x.numel(), BLOCK=1024, grid=(1,))
+    finally:
+        del linecache.cache[name]
+
+
+def test_compiled_and_dropped_kernels_release_their_compiler_context(monkeypatch):
+    contexts = []
+    create = ir.context
+
+    def watching(*args, **kwargs):
+        context = create(*args, **kwargs)
+        contexts.append(weakref.ref(context))
+        return context
+
+    monkeypatch.setattr(ir, "context", watching)
+    x, out = torch.arange(1000, dtype=torch.float32), torch.zeros(1000)
+    kernels = 5
+    for index in range(kernels):
+        compile_and_drop(9300 + index, x, out)
+    gc.collect()
+    assert len(contexts) == kernels
+    alive = sum(reference() is not None for reference in contexts)
+    assert alive == 0, f"{alive} of {kernels} compiler contexts outlived their dropped kernels"
+
+
+class _Module:
+    """Stands in for Triton's module object: weakly referenceable, with attributes."""
+
+
+def test_module_attributes_are_released_only_after_the_module_is_gone():
+    module, context = _Module(), _Module()
+    module.context = context
+    alive = weakref.ref(context)
+    compiler._release_attributes_with_module(module)
+    compiler._release_attributes_with_module(module)  # Every stage may ask; one release is registered.
+    del context
+    gc.collect()
+    assert alive() is module.context, "the context must stay while its module is alive"
+    held = vars(module)  # What an unfixed deallocator leaves behind.
+    del module
+    gc.collect()
+    assert alive() is None and held == {}
+
+
+def test_a_live_module_keeps_its_context_at_interpreter_exit():
+    module = _Module()
+    module.context = _Module()
+    compiler._release_attributes_with_module(module)
+    (release,) = [f for f in weakref.finalize._registry if f.peek() is not None and f.peek()[0] is module]
+    assert release.atexit is False, "emptying a live module's attributes at exit would free its context first"
+
+
+def test_an_object_without_weak_references_or_attributes_is_left_alone():
+    compiler._release_attributes_with_module("not a module")
+    compiler._release_attributes_with_module(None)

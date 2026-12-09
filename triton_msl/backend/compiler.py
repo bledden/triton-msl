@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import threading
 import warnings
+import weakref
 from dataclasses import dataclass, field, MISSING
 from typing import Dict
 
@@ -63,6 +64,51 @@ def _warn_cpp_fallback(metadata, reason):
 # unique per distinct kernel — identical kernels share, distinct kernels never
 # collide — and the launcher resolves it via ``metadata.msl_hash``.
 _MSL_BY_KEY: dict = {}
+
+_RELEASE_MARK = "_triton_msl_attributes_released_with_module"
+
+
+def _release_attributes_with_module(module):
+    """Release a Triton module's attributes once the module itself is gone.
+
+    Triton keeps the MLIR context alive by attaching it to its module object
+    (``module.context = context``). Both are pybind11 objects, and every pybind11
+    extension in a process that shares one internals version also shares the
+    base type whose deallocator frees an object's attributes. That base type
+    belongs to whichever extension was imported first. When it is PyTorch's
+    (2.12.1 here) on Python 3.12+, a module's attributes live in a managed
+    dictionary that deallocator never clears, so each compile left its whole
+    context behind: about 690 KB per distinct kernel.
+
+    The attributes are emptied by a weak-reference callback, which pybind11 runs
+    after the module's C++ object has been destroyed. Emptying them earlier would
+    free a context its module still uses. For the same reason the callback is not
+    run at interpreter exit, when the module may still be alive. Where the
+    deallocator is correct the callback finds the same attributes it would have
+    cleared an instant later.
+    """
+    try:
+        attributes = vars(module)
+    except TypeError:
+        return
+    if type(attributes) is not dict or _RELEASE_MARK in attributes:
+        return
+    try:
+        release = weakref.finalize(module, attributes.clear)
+    except TypeError:
+        return
+    release.atexit = False
+    attributes[_RELEASE_MARK] = True
+
+
+def _module_stage(stage, options):
+    """A compile stage that takes Triton's module object as its source."""
+
+    def run(src, metadata):
+        _release_attributes_with_module(src)
+        return stage(src, metadata, options)
+
+    return run
 
 
 def _stash_msl(msl_src, key, block_size=None):
@@ -441,14 +487,14 @@ class MetalBackend(BaseBackend):
 
         if language == Language.GLUON:
             # Gluon: skip TTIR, use gluon-specific passes to reach TTGIR.
-            stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options)
+            stages["ttgir"] = _module_stage(self.gluon_to_ttgir, options)
         else:
             # Triton (default): TTIR → TTGIR
-            stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
-            stages["ttgir"] = lambda src, metadata: self.make_ttgir(src, metadata, options)
+            stages["ttir"] = _module_stage(self.make_ttir, options)
+            stages["ttgir"] = _module_stage(self.make_ttgir, options)
 
         # Always generate MSL (needed by MLX dispatch path).
-        stages["msl"] = lambda src, metadata: self.make_msl(src, metadata, options)
+        stages["msl"] = _module_stage(self.make_msl, options)
 
         # Optional C++ LLVM IR lowering: when enabled, the metallib stage
         # uses LLVM IR → xcrun metal instead of MSL → xcrun metal.
