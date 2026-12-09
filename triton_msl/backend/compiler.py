@@ -2135,27 +2135,12 @@ class MetalBackend(BaseBackend):
                             stderr=str(e),
                         ) from e
 
-                    # Read the freshly-placed metallib INSIDE the retry loop, so a
-                    # concurrent cache clear that deletes it between os.replace and
-                    # this read is handled like the other transients (retry; raise
-                    # MetalCompilationError on the last attempt) rather than escaping
-                    # as a bare FileNotFoundError.
-                    try:
-                        with open(metallib_path, "rb") as f:
-                            f.read()  # retain existing vanished-file retry contract
-                        data = fresh_data
-                    except FileNotFoundError as e:
-                        _last_transient_exc = e
-                        if _attempt < _METALLIB_COMPILE_ATTEMPTS - 1:
-                            time.sleep(0.05 * (_attempt + 1))
-                            continue
-                        from triton_msl.errors import MetalCompilationError
-
-                        raise MetalCompilationError(
-                            f"Metal library read failed (metallib vanished after replace: {e})",
-                            msl_source=air_path,
-                            stderr=str(e),
-                        ) from e
+                    # The compile is complete and its bytes are in hand. The
+                    # published file is not read back: a cache clear or a
+                    # concurrent writer may already have removed or replaced
+                    # it, and neither makes this result wrong. The record
+                    # below binds these bytes, so such an entry only misses.
+                    data = fresh_data
 
                     # Success — break out of the retry loop.
                     break
@@ -2590,27 +2575,12 @@ class MetalBackend(BaseBackend):
                             stderr=str(e),
                         ) from e
 
-                    # Read the freshly-placed metallib INSIDE the retry loop, so a
-                    # concurrent cache clear that deletes it between os.replace and
-                    # this read is handled like the other transients (retry; raise
-                    # MetalCompilationError on the last attempt) rather than escaping
-                    # as a bare FileNotFoundError.
-                    try:
-                        with open(metallib_path, "rb") as f:
-                            f.read()  # retain existing vanished-file retry contract
-                        data = fresh_data
-                    except FileNotFoundError as e:
-                        _last_transient_exc = e
-                        if _attempt < _METALLIB_COMPILE_ATTEMPTS - 1:
-                            time.sleep(0.05 * (_attempt + 1))
-                            continue
-                        from triton_msl.errors import MetalCompilationError
-
-                        raise MetalCompilationError(
-                            f"Metal library read failed (metallib vanished after replace: {e})",
-                            msl_source=air_path,
-                            stderr=str(e),
-                        ) from e
+                    # The compile is complete and its bytes are in hand. The
+                    # published file is not read back: a cache clear or a
+                    # concurrent writer may already have removed or replaced
+                    # it, and neither makes this result wrong. The record
+                    # below binds these bytes, so such an entry only misses.
+                    data = fresh_data
 
                     # Success — break out of the retry loop.
                     break

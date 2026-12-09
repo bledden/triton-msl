@@ -174,3 +174,29 @@ def test_public_cache_replacement_cannot_be_certified_as_private_output(build, r
     # The record binds OUR linker result; the replaced pair cannot hit next time.
     assert compile(route) == expected
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("route", ["msl", "llir"])
+def test_a_cache_clear_right_after_publication_keeps_the_compiled_library(build, route, monkeypatch):
+    compile, _, calls, root = build
+    real = compiler.os.replace
+    cleared = []
+
+    def clearing(source, destination):
+        real(source, destination)
+        if str(destination).endswith(".metallib"):
+            Path(destination).unlink()
+            cleared.append(destination)
+
+    monkeypatch.setattr(compiler.os, "replace", clearing)
+    expected = b"LIB:toolchain-one:" + (b"-std=metal3.1" if route == "msl" else b"ir")
+    # The compile succeeded and its bytes are in hand: one compile, returned as produced.
+    assert compile(route) == expected
+    assert len(calls) == 1 and len(cleared) == 1
+    assert not list(root.glob("*.metallib"))
+    # The record left without its library is only a miss; the next compile publishes normally.
+    monkeypatch.setattr(compiler.os, "replace", real)
+    assert compile(route) == expected
+    assert len(calls) == 2
+    assert compile(route) == expected
+    assert len(calls) == 2

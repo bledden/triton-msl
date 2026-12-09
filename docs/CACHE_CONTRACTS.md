@@ -11,8 +11,14 @@ wording, missing source coordinates or empty stderr cannot make that failure
 retriable or autotuner-prunable. The missing-toolchain diagnostic only supplies
 installation guidance; it does not change this failure disposition. Bounded retries
 remain for specifically observed missing-artifact conditions, including an absent
-AIR file after a successful compiler exit and a vanished cache file. A later
-successful attempt must not erase an earlier failed compiler or linker exit.
+AIR file after a successful compiler exit and a cache entry that vanishes while it
+is being looked up. A later successful attempt must not erase an earlier failed
+compiler or linker exit.
+
+A finished compile returns the bytes its own linker wrote and does not read the
+published cache entry back. A cache clear or a concurrent writer that removes or
+replaces the entry right after publication cannot fail that compile or change its
+result; the record binds the returned bytes, so such an entry is only a miss.
 
 Source records use an explicit native `GPUTarget` codec; a generic object-to-dict
 fallback is not allowed. Unknown native metadata makes that product non-cacheable

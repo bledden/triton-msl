@@ -21,6 +21,11 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   PyTorch imported before Triton on Python 3.12 or later, each distinct kernel
   left its whole MLIR context behind, about 690 KB of process memory per
   kernel as measured on Python 3.14. 0.3.0 behaves the same way.
+- A cache clear that lands right after a kernel's Metal library is published
+  no longer fails that compile. The library was read back from the shared
+  cache after publication, so a concurrent `rm -rf` of the cache directory
+  could turn a successful compile into a compilation error. The compile now
+  returns the bytes it produced; both the MSL and LLVM IR paths.
 - Read Metal buffer contents through a direct pointer. On PyObjC before 13,
   each read through the bridge left one or two small Python objects behind,
   two to five per host launch.

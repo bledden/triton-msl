@@ -13,9 +13,11 @@ or any external deletion) hitting either window raised a bare FileNotFoundError
 that escaped — a loud CPU-fallback flake that passes on rerun (never
 silent-wrong).
 
-Fix: treat a vanished metallib as a cache miss / retriable transient.  The
-cache-hit read recompiles on FileNotFoundError; the final read is moved inside
-the retry loop.  Real metal -c / metallib compile errors still raise.
+Fix: treat a vanished metallib as a cache miss.  The cache-hit read recompiles
+on FileNotFoundError.  The final read no longer exists: a finished compile
+returns the bytes its own linker wrote, so a cache clear right after publication
+cannot fail it (tests/test_metallib_cache_contract.py pins that deterministically
+for both compile paths).  Real metal -c / metallib compile errors still raise.
 """
 
 import os

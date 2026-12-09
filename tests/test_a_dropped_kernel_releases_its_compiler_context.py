@@ -142,3 +142,46 @@ def test_every_stage_that_is_handed_a_module_registers_the_release(monkeypatch):
             stages[name](module, metadata)
             assert seen[-1] is module, f"the {name} stage did not register the release (C++ route: {use_cpp})"
         assert ("cpp_ttgir" in metadata) is use_cpp, "the C++ route's own msl stage must be the one exercised"
+
+
+_TTGIR = """module attributes {"ttg.num-ctas" = 1 : i32,
+  "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @NAME(%out: !tt.ptr<f32>) {
+    %c = arith.constant 1.0 : f32
+    tt.store %out, %c : !tt.ptr<f32>
+    tt.return
+  }
+}"""
+
+
+def test_a_compile_from_a_ttgir_file_on_the_cpp_route_releases_its_context(tmp_path, monkeypatch):
+    """A ``.ttgir`` input starts at the msl stage, which the C++ route replaces with its own."""
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import IRSource, Language
+
+    monkeypatch.setenv("TRITON_MSL_USE_CPP", "1")
+    monkeypatch.delenv("TRITON_MSL_FORCE_PYTHON", raising=False)
+    monkeypatch.setattr(compiler.MetalBackend, "_cpp_load_failure", lambda self: None)
+    backend = compiler.MetalBackend(GPUTarget("metal", "apple-m4", 32))
+    options = backend.parse_options({})
+    stages = {}
+    backend.add_stages(stages, options, Language.TRITON)
+    contexts = []
+    kernels = 5
+    for index in range(kernels):
+        path = tmp_path / f"kernel_{index}.ttgir"
+        path.write_text(_TTGIR.replace("NAME", f"from_ttgir_{index}"))
+        context = ir.context()
+        ir.load_dialects(context)
+        source = IRSource(str(path), context, backend)
+        contexts.append(weakref.ref(context))
+        # As Triton's compile does for an IR file: the module takes the context, then the msl stage runs.
+        module = source.make_ir(backend.target, options, None, None, context)
+        assert module.context is context
+        metadata = {}
+        msl = stages["msl"](module, metadata)
+        assert f"kernel void from_ttgir_{index}(" in msl and "cpp_ttgir" in metadata
+        del source, module, context
+    gc.collect()
+    alive = sum(reference() is not None for reference in contexts)
+    assert alive == 0, f"{alive} of {kernels} compiler contexts outlived their dropped modules"
