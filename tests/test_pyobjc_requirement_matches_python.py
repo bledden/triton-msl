@@ -1,4 +1,5 @@
-"""The declared PyObjC floor: 13.0 where it can be installed, 10.0 on Python 3.10. Device-free."""
+"""The declared PyObjC floor is 10.0 on every supported Python: the backend owns its Metal objects
+explicitly, so it does not need the bridge release that fixed ownership (13.0, Python 3.11+ only). Device-free."""
 
 from pathlib import Path
 
@@ -28,13 +29,9 @@ def floors(python_version, platform="darwin"):
     return selected
 
 
-@pytest.mark.parametrize("python_version", ["3.11", "3.12", "3.13", "3.14", "3.15"])
-def test_python_that_can_install_the_fixed_bridge_requires_it(python_version):
-    assert floors(python_version) == dict.fromkeys(FRAMEWORKS, ">=13.0")
-
-
-def test_python_3_10_keeps_a_bridge_it_can_install():
-    assert floors("3.10") == dict.fromkeys(FRAMEWORKS, ">=10.0")
+@pytest.mark.parametrize("python_version", ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"])
+def test_every_supported_python_can_install_the_required_bridge(python_version):
+    assert floors(python_version) == dict.fromkeys(FRAMEWORKS, ">=10.0")
 
 
 def test_no_pyobjc_requirement_off_macos():

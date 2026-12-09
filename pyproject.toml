@@ -34,20 +34,14 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 # PyObjC before 13.0 over-retains every object a Metal `new...` method returns
-# (ronaldoussoren/pyobjc#690), and 13.0 is the first fixed release: no 12.x
-# release carries the fix. 13.x needs Python 3.11, so Python 3.10 keeps the
-# older bridge. The backend does not depend on the bridge for this on any
-# version: every Metal object it creates with a `new` method takes explicit
-# ownership (triton_msl/_metal_owned.py).
+# (ronaldoussoren/pyobjc#690). The backend does not depend on the bridge for
+# this: every Metal object it creates with a `new` method takes explicit
+# ownership (triton_msl/_metal_owned.py), so one floor serves every Python.
 dependencies = [
-    "pyobjc-core>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
-    "pyobjc-framework-Metal>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
-    "pyobjc-framework-MetalPerformanceShaders>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
-    "pyobjc-framework-Cocoa>=13.0; sys_platform == 'darwin' and python_version >= '3.11'",
-    "pyobjc-core>=10.0; sys_platform == 'darwin' and python_version < '3.11'",
-    "pyobjc-framework-Metal>=10.0; sys_platform == 'darwin' and python_version < '3.11'",
-    "pyobjc-framework-MetalPerformanceShaders>=10.0; sys_platform == 'darwin' and python_version < '3.11'",
-    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin' and python_version < '3.11'",
+    "pyobjc-core>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Metal>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-MetalPerformanceShaders>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]
