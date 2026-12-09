@@ -768,11 +768,15 @@ extern "C" const char* triton_msl_run_to_llvm(const char* mlir_text,
         }
     }
 
-    // Default implicit args if no __metal_* calls were found (shouldn't
-    // happen for real kernels, but be safe).
+    // A kernel with no __metal_* call was not rewritten above: its parameters
+    // are still plain pointers and integers, and it has no thread position or
+    // grid size parameter. There is no Metal kernel signature to describe, so
+    // decline it. Describing two parameters that were never added read past the
+    // end of the parameter list.
     if (airImplicitArgs.empty()) {
-        airImplicitArgs.push_back({"air.threadgroup_position_in_grid", "pid"});
-        airImplicitArgs.push_back({"air.thread_position_in_threadgroup", "lid"});
+        static std::string errMsg =
+            "kernel reads no thread position or grid size; the C++ route has no Metal signature for it";
+        return errMsg.c_str();
     }
 
     if (optimize_scalar_cfg) {

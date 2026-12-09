@@ -957,6 +957,11 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   inactive lanes could read outside their allocation. The load is now control
   dependent on the mask. The typed-pointer rewrite on that route now keeps
   `volatile` on loads; 0.3.0 dropped it.
+- Opt-in C++ route: compiling a kernel that never reads its thread position or
+  grid size (for example one that only stores a constant through a pointer) ended
+  the process with a segmentation fault when the kernel had fewer than two
+  parameters. The native lowering now declines such a kernel and the compile
+  falls back to the default route, with the reason in `cpp_fallback_reason`.
 - Host-copy route: if submission or waiting raised, 0.3.0 dropped its references to
   the launch's buffers and owners while GPU work could still be pending. 0.4.0 retains
   them until the GPU's access has provably ended: the failure came before any commit
