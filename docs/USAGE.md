@@ -404,6 +404,27 @@ win rather than a speed one — fp32 MPS BLAS still runs the prefill matmul fast
 per-group decode with zero points, and the skinny/deep matmul shapes that were
 occupancy-starved gained a deterministic two-pass split-K.
 
+## Memory kept per compiled kernel
+
+A program that compiles many distinct kernels in one process, such as an
+autotuning sweep, keeps a small amount of memory for each one after the kernel
+itself is dropped. On Python 3.14 with PyTorch 2.12.1 this measured about 10 KB
+per distinct kernel for small kernels. It has three separate sources:
+
+- **The backend's Metal-source cache.** The generated Metal source of every
+  kernel compiled or loaded in the process is kept in memory for the life of the
+  process, so its size follows the size of the generated source. It is never
+  evicted.
+- **Triton's own registries** of compiled functions and types.
+- **840 bytes per kernel inside Triton, on some stacks only.** Triton sets three
+  attributes on its code builder. On Python 3.12 or later, when PyTorch is
+  imported before Triton, those attributes (the compile options and two small
+  dictionaries; six Python objects) are not released when the builder is. The
+  backend is never handed the builder and does not work around this. It does not
+  occur on Python 3.10 or 3.11, or when Triton is imported first.
+
+The backend keeps nothing per launch.
+
 ## Tuning flags
 
 The first four flags are default-on and can be disabled for diagnosis.
