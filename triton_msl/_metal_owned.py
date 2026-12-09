@@ -101,6 +101,46 @@ def with_bytes(device, data, nbytes, options):
     return _adopt(objc, release, send(objc.pyobjc_id(device), selector, source, nbytes, options))
 
 
+_contents = None
+
+
+def contents(buffer, nbytes):
+    """A writable view of the first ``nbytes`` of a shared buffer's memory.
+
+    ``buffer.contents().as_buffer(n)`` leaks one Python object per call on PyObjC
+    before 13.0 (two on 12.2.2), and a host launch makes that call for every
+    copied operand, scalar and copy-back. Reading the ``contents`` pointer
+    directly leaves nothing behind and is several times cheaper. The view does
+    not keep ``buffer`` alive: the caller holds it for as long as the view is used.
+    """
+    global _contents
+    objc = (_runtime or _load())[0]
+    if not isinstance(buffer, objc.objc_object):
+        return buffer.contents().as_buffer(nbytes)
+    if _contents is None:
+        lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        lib.sel_registerName.restype = ctypes.c_void_p
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+        pointer = ctypes.c_void_p
+        send = ("objc_msgSend", lib)
+        _contents = (
+            ctypes.CFUNCTYPE(pointer, pointer, pointer)(send),
+            lib.sel_registerName(b"contents"),
+            ctypes.CFUNCTYPE(ctypes.c_size_t, pointer, pointer)(send),
+            lib.sel_registerName(b"length"),
+        )
+    read, selector, measure, length = _contents
+    identity = objc.pyobjc_id(buffer)
+    available = measure(identity, length)
+    if nbytes > available:
+        # The bridge bounded its view by nothing at all; a raw pointer must be bounded here.
+        raise ValueError(f"cannot view {nbytes} bytes of a {available}-byte Metal buffer")
+    address = read(identity, selector)
+    if not address:
+        raise ValueError("Metal buffer has no CPU-visible contents (private storage)")
+    return memoryview((ctypes.c_char * nbytes).from_address(address)).cast("B")
+
+
 _object_senders = {}
 
 

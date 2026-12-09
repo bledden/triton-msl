@@ -1402,6 +1402,7 @@ class MetalLauncher:
                     "(correct-or-refuse). Store to a tensor whose storage the kernel does not also load."
                 )
         import ctypes
+        from triton_msl import _metal_owned as _metal_buffers
 
         # Decided before the hook runs: a hook that removes itself still ran.
         _memo_free = not _runs_a_hook(launch_enter_hook)
@@ -2126,7 +2127,7 @@ class MetalLauncher:
                     metal_buf, aligned_mem, size_class = pool.acquire(storage_nbytes)
                     pool_releases.append((metal_buf, aligned_mem, size_class))
                     src = (ctypes.c_char * storage_nbytes).from_address(source.data_ptr())
-                    dst_view = metal_buf.contents().as_buffer(storage_nbytes)
+                    dst_view = _metal_buffers.contents(metal_buf, storage_nbytes)
                     dst = (ctypes.c_char * storage_nbytes).from_buffer(dst_view)
                     ctypes.memmove(dst, src, storage_nbytes)
                     if group["is_output"]:
@@ -2171,7 +2172,7 @@ class MetalLauncher:
                         metal_buf, aligned_mem, size_class = pool.acquire(storage_nbytes)
                         pool_releases.append((metal_buf, aligned_mem, size_class))
                         src = (ctypes.c_char * storage_nbytes).from_address(storage_ptr)
-                        dst_view = metal_buf.contents().as_buffer(storage_nbytes)
+                        dst_view = _metal_buffers.contents(metal_buf, storage_nbytes)
                         dst = (ctypes.c_char * storage_nbytes).from_buffer(dst_view)
                         ctypes.memmove(dst, src, storage_nbytes)
                         if group["is_output"]:
@@ -2210,7 +2211,7 @@ class MetalLauncher:
                         metal_buf, aligned_mem, size_class = pool.acquire(nbytes)
                         pool_releases.append((metal_buf, aligned_mem, size_class))
                         src = (ctypes.c_char * nbytes).from_address(arg_f32.data_ptr())
-                        dst_view = metal_buf.contents().as_buffer(nbytes)
+                        dst_view = _metal_buffers.contents(metal_buf, nbytes)
                         dst = (ctypes.c_char * nbytes).from_buffer(dst_view)
                         ctypes.memmove(dst, src, nbytes)
                         buffers.append((metal_buf, 0))
@@ -2284,7 +2285,7 @@ class MetalLauncher:
                             metal_buf, aligned_mem, size_class = pool.acquire(copy_bytes)
                             pool_releases.append((metal_buf, aligned_mem, size_class))
                             src = (ctypes.c_char * copy_bytes).from_address(src_t.data_ptr())
-                            dst_view = metal_buf.contents().as_buffer(copy_bytes)
+                            dst_view = _metal_buffers.contents(metal_buf, copy_bytes)
                             dst = (ctypes.c_char * copy_bytes).from_buffer(dst_view)
                             ctypes.memmove(dst, src, copy_bytes)
                             buffers.append((metal_buf, 0))
@@ -2317,7 +2318,7 @@ class MetalLauncher:
                             metal_buf, aligned_mem, size_class = pool.acquire(nbytes)
                             pool_releases.append((metal_buf, aligned_mem, size_class))
                             src = (ctypes.c_char * nbytes).from_address(cpu_tensor.data_ptr())
-                            dst_view = metal_buf.contents().as_buffer(nbytes)
+                            dst_view = _metal_buffers.contents(metal_buf, nbytes)
                             dst = (ctypes.c_char * nbytes).from_buffer(dst_view)
                             ctypes.memmove(dst, src, nbytes)
                             buffers.append((metal_buf, 0))
@@ -2337,7 +2338,7 @@ class MetalLauncher:
                             metal_buf, aligned_mem, size_class = pool.acquire(nbytes)
                             pool_releases.append((metal_buf, aligned_mem, size_class))
                             src = (ctypes.c_char * nbytes).from_address(ptr)
-                            dst_view = metal_buf.contents().as_buffer(nbytes)
+                            dst_view = _metal_buffers.contents(metal_buf, nbytes)
                             dst = (ctypes.c_char * nbytes).from_buffer(dst_view)
                             ctypes.memmove(dst, src, nbytes)
                             buffers.append((metal_buf, 0))
@@ -2348,14 +2349,14 @@ class MetalLauncher:
                     size = len(payload)
                     buf = pool.acquire_scalar(size)
                     pool_releases.append(("scalar", buf, size))
-                    view = buf.contents().as_buffer(size)
+                    view = _metal_buffers.contents(buf, size)
                     view[:size] = payload
                     buffers.append((buf, 0))
                 elif arg is None:
                     # Optional pointer argument (mask, other, scale) — pack as null.
                     buf = pool.acquire_scalar(8)
                     pool_releases.append(("scalar", buf, 8))
-                    view = buf.contents().as_buffer(8)
+                    view = _metal_buffers.contents(buf, 8)
                     struct.pack_into("Q", view, 0, 0)
                     buffers.append((buf, 0))
                 elif isinstance(arg, str):
@@ -2374,7 +2375,7 @@ class MetalLauncher:
                 _packed_buffer = pool.acquire_scalar(_packed_size)
                 # Register before property/fill calls that may raise.
                 pool_releases.append(("scalar", _packed_buffer, _packed_size))
-                _packed_view = _packed_buffer.contents().as_buffer(_packed_size)
+                _packed_view = _metal_buffers.contents(_packed_buffer, _packed_size)
                 _packed_view[:_packed_size] = _packed_payload
                 buffers.append((_packed_buffer, 0))
 
@@ -2419,7 +2420,7 @@ class MetalLauncher:
                 pool_reusable = True
 
             if _assert_desc is not None:
-                check_failure(int.from_bytes(_assert_buffer.contents().as_buffer(4), "little"), _assert_desc)
+                check_failure(int.from_bytes(_metal_buffers.contents(_assert_buffer, 4), "little"), _assert_desc)
 
             # Copy results back from Metal buffers to tensor memory.
             for entry in tensor_copies:
@@ -2434,7 +2435,7 @@ class MetalLauncher:
                     if nbytes % _esz != 0:
                         raise RuntimeError("host-roundtrip whole-storage copy-back has a partial element")
                     _count = nbytes // _esz
-                    src_view = metal_buf.contents().as_buffer(nbytes)
+                    src_view = _metal_buffers.contents(metal_buf, nbytes)
                     flat_cpu = _torch.empty(_count, dtype=tensor.dtype)
                     ctypes.memmove(
                         (ctypes.c_char * nbytes).from_address(flat_cpu.data_ptr()),
@@ -2448,7 +2449,7 @@ class MetalLauncher:
 
                 if isinstance(_marker, tuple) and _marker[0] == "whole_storage_host":
                     _storage_ptr = _marker[1]
-                    src_view = metal_buf.contents().as_buffer(nbytes)
+                    src_view = _metal_buffers.contents(metal_buf, nbytes)
                     ctypes.memmove(
                         (ctypes.c_char * nbytes).from_address(_storage_ptr),
                         (ctypes.c_char * nbytes).from_buffer(src_view),
@@ -2465,7 +2466,7 @@ class MetalLauncher:
                 if isinstance(_marker, tuple) and _marker[0] == "faithful_strided":
                     _reach, _esz = _marker[1], _marker[2]
                     _rbytes = _reach * _esz
-                    src_view = metal_buf.contents().as_buffer(_rbytes)
+                    src_view = _metal_buffers.contents(metal_buf, _rbytes)
                     flat_cpu = _torch.empty(_reach, dtype=tensor.dtype)
                     ctypes.memmove(
                         (ctypes.c_char * _rbytes).from_address(flat_cpu.data_ptr()),
@@ -2494,18 +2495,18 @@ class MetalLauncher:
                 )
 
                 if is_f64_downcast:
-                    src_view = metal_buf.contents().as_buffer(nbytes)
+                    src_view = _metal_buffers.contents(metal_buf, nbytes)
                     dst = (ctypes.c_char * nbytes).from_address(cpu_tensor.data_ptr())
                     ctypes.memmove(dst, (ctypes.c_char * nbytes).from_buffer(src_view), nbytes)
                     tensor.copy_(cpu_tensor.double())
                 elif cpu_tensor is not None:
-                    src_view = metal_buf.contents().as_buffer(nbytes)
+                    src_view = _metal_buffers.contents(metal_buf, nbytes)
                     dst = (ctypes.c_char * nbytes).from_address(cpu_tensor.data_ptr())
                     ctypes.memmove(dst, (ctypes.c_char * nbytes).from_buffer(src_view), nbytes)
                     tensor.copy_(cpu_tensor)
                     _torch.mps.synchronize()
                 else:
-                    src_view = metal_buf.contents().as_buffer(nbytes)
+                    src_view = _metal_buffers.contents(metal_buf, nbytes)
                     dst = (ctypes.c_char * nbytes).from_address(tensor.data_ptr())
                     ctypes.memmove(dst, (ctypes.c_char * nbytes).from_buffer(src_view), nbytes)
 
