@@ -1971,6 +1971,12 @@ def _lse_store(value, elem):
     return f"{elem}({value})"
 
 
+# The float32 attention shader rescales its four accumulator fragments in one round trip through
+# the SIMD group's scratch where that scratch fits (see the rescale below). False keeps one round
+# trip per fragment, the text emitted before; tests compare the bytes the two forms write.
+_FA_RESCALE_FRAGMENTS_TOGETHER = True
+
+
 def make_flash_attention_kernel_simdgroup(
     head_dim=128,
     BLOCK_M=32,
@@ -2195,6 +2201,17 @@ def make_flash_attention_kernel_simdgroup(
     # refused while P had a half tile of its own.
     if _p_in_scores:
         _tg_bytes += BM * BN * 2
+    # A float32 accumulator's four fragments are rescaled together when each SIMD group can own
+    # 4 * 64 scratch cells instead of 64. Where that does not fit, one fragment at a time.
+    _rescale_together = (
+        _FA_RESCALE_FRAGMENTS_TOGETHER
+        and elem != "half"
+        and not half_accumulate
+        and fragment_lowering == "off"
+        and _tg_bytes + n_groups * (256 - 64) * 4 <= 32768
+    )
+    if _rescale_together:
+        _tg_bytes += n_groups * (256 - 64) * 4
     if _tg_bytes > 32768:
         raise ValueError(
             f"simd FA threadgroup memory {_tg_bytes}B exceeds the 32KB M-series limit "
@@ -2355,7 +2372,7 @@ def make_flash_attention_kernel_simdgroup(
         p_write, p_src = (_p_cell("tgP") if _float_p else "tgP[r*BN+cj] = half(p);"), "tgP"
         p_zero = "tgP[pr*BN+cj] = 0.0f;" if _float_p else "tgP[pr*BN+cj] = half(0.0f);"
     else:
-        p_buffers = f"    threadgroup float on_scratch[{n_groups} * 64];"
+        p_buffers = f"    threadgroup float on_scratch[{n_groups} * {256 if _rescale_together else 64}];"
         p_write, p_src = _p_cell("tg_S"), "tg_S"
         p_zero = "tg_S[pr*BN+cj] = 0.0f;"
     _score_store_update = (
@@ -2419,6 +2436,31 @@ def make_flash_attention_kernel_simdgroup(
             + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);\n            "
             + _fa_row_loop(
                 "\n                simdgroup_load(o[@ROW@][t], tg_S + sgitg*256u + @ROW@*64u, 8u);\n            ",
+                _expanded,
+            )
+            + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);"
+        )
+
+    # A float32 source keeps P in the score tile, so the fragments cannot borrow it. Where the
+    # working set allows, each SIMD group owns 256 scratch cells of its own and takes its four
+    # fragments through them together: three group barriers and one round trip for each source
+    # key block, where one fragment at a time takes twelve and four. Every element is still
+    # multiplied once by its row's alpha, so the bytes are the same.
+    if _rescale_together:
+        _alpha_rescale = (
+            "// The four row fragments share one round trip through this group's scratch.\n            "
+            + _fa_row_loop(
+                "\n                simdgroup_store(o[@ROW@][t], on_scratch + sgitg*256u + @ROW@*64u, 8u);\n            ",
+                _expanded,
+            )
+            + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);\n            "
+            + _fa_row_loop(
+                "\n                for (uint e=lid%32u;e<64u;e+=32u) {\n                    float a=tg_alpha[@ROW@*8u+e/8u];\n                    on_scratch[sgitg*256u+@ROW@*64u+e] = float(on_scratch[sgitg*256u+@ROW@*64u+e] * float(isfinite(a) ? a : 0.0f));\n                }\n            ",
+                _expanded,
+            )
+            + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);\n            "
+            + _fa_row_loop(
+                "\n                simdgroup_load(o[@ROW@][t], on_scratch + sgitg*256u + @ROW@*64u, 8u);\n            ",
                 _expanded,
             )
             + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);"

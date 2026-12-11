@@ -39,5 +39,10 @@
     "file": "_flash_attn_fwd.ttgir",
     "source": "fa512-observed-event-attempt001-20261026/worker/TRITON_CACHE_DIR/FKZRKO6XP5DNQMAVSI54EIDKGWXRRM4HXOSIXTVGAAMIK7JT2H2A/_flash_attn_fwd.ttgir",
     "sha256": "4bbdbe1c5768a38b1710ecd953766d6ca98878295d433a31c7872f9a4b878e9a"
+  },
+  {
+    "file": "_flash_attn_fwd_fp32.ttgir",
+    "source": "fable-launch-cost-c585c53-20261211/raw-plain/base-native/fa512_f4_causal0-a/dirs/TRITON_CACHE_DIR/L7FM7YIXDDOAU4OFPRZCT3NAOPTSDNOHKG5QQDT36TKNFUNYKWRA/_flash_attn_fwd.ttgir",
+    "sha256": "7afa4dbdf68b1840c8b8e264b02767b1d242bb7ec7c3555ae6e6c078a6e0c0a7"
   }
 ]
