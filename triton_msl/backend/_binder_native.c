@@ -518,9 +518,11 @@ static PyObject *scalar_statistics(PyObject *module, PyObject *unused) {
     return Py_BuildValue("{s:K,s:K}","hits",s->scalar_hits,"misses",s->scalar_misses);
 }
 
-/* Optional attention scalar-domain proof (driver._attention_unsigned_scalars_reason, the
- * statements before its storage loop). It answers only "every one of those statements would
- * pass without running any code but the interpreter's own": exact built-in containers,
+/* Optional attention scalar-domain proof (driver._attention_scalar_statements, the scalar
+ * check's statements before its storage loop). The answer is for a call made next by the
+ * bytecode frame that asked: a C caller's own call entry and C-stack check are not modelled.
+ * It answers only "every one of those statements would pass without running any code but
+ * the interpreter's own": exact built-in containers,
  * built-in int arguments, str declarations and bytes payloads, under the unreplaced packer,
  * canonicaliser, names and import. Nothing here calls back into Python or releases the GIL,
  * so a decline has observed nothing and the complete statements run from their first one:
@@ -569,6 +571,11 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
     State *s=PyModule_GetState(module);
     /* Without the shared key census every check would walk sys.modules: not worth taking. */
     if (s->att_ready || !s->key_census || !PyFunction_Check(fn)) Py_RETURN_FALSE;
+    /* The interpreter's own call entry cannot be named from here: compare with the one another
+       ordinary function (the binder's Python fallback) carries, so an entry replaced from C
+       before configuration is not recorded as the ordinary one. */
+    if (!s->bind || !PyFunction_Check(s->bind) ||
+        ((PyFunctionObject *)fn)->vectorcall!=((PyFunctionObject *)s->bind)->vectorcall) Py_RETURN_FALSE;
     PyObject *a[A_COUNT]={0}; int admitted=0; unsigned int version=0;
     PyObject *g=PyFunction_GET_GLOBALS(fn), *b=((PyFunctionObject *)fn)->func_builtins;
     if (!exact_keys(s,g) || !exact_keys(s,b)) Py_RETURN_FALSE;
