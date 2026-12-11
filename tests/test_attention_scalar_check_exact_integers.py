@@ -152,6 +152,13 @@ def cases():
         (["other_tag", [0], [], None], [5], ["i32"], [pack(5, "i32")]),
         (("attention_signed_cells_v1", (0,), (), None), [5], ["i32"], [pack(5, "i32")]),
         (None, [5], ["i32"], [pack(5, "i32")]),
+        # A negative value under an unsigned declaration, beside the payload a signed reading of it gives.
+        (["attention_signed_cells_v1", [], [0], None], [-1], ["u32"], [b"\xff" * 4]),
+        (["attention_signed_cells_v1", [], [0], None], [-1], ["u64"], [b"\xff" * 8]),
+        (["attention_signed_cells_v1", [], [0], None], [-(2**31)], ["u32"], [b"\0\0\0\x80"]),
+        # An index inside the declarations and payloads but past the arguments.
+        (["attention_unsigned_scalars_v1", [2], [], None], [5, 6], ["i32"] * 3, [pack(5, "i32")] * 3),
+        (["attention_unsigned_scalars_v1", [], [40], None], [5, 6], ["i32"] * 64, [pack(5, "i32")] * 64),
     ]
     out += malformed_descriptors() + storages()
     return out
@@ -333,3 +340,377 @@ def test_a_replaced_type_canonicaliser_is_called_for_every_argument(monkeypatch)
     monkeypatch.setattr(sig, "_canonical_type", canonical)
     assert driver._attention_unsigned_scalars_reason(*launch()) is None
     assert seen == ["i32"] * 14
+
+
+# ---- A replaced packer that changes state between arguments ---------------------------------------
+#
+# The check reads each argument, declaration and payload at that argument's turn, after whatever the
+# packer did while it was asked about the earlier ones. A shorter way through the check has to keep
+# which values are read, in which order, and which refusal comes first.
+
+
+def _late_payload(calls, kargs, signatures, payloads):
+    if len(calls) == 3:
+        payloads[9] = b"\xff\xff\xff\x7f"  # a later argument's payload: refused at 9, never reached before
+
+
+def _late_value(calls, kargs, signatures, payloads):
+    if len(calls) == 2:
+        # a later argument leaves the range the template reads, in a width that holds it
+        kargs[6], signatures[6], payloads[6] = 2**31, "i64", pack(2**31, "i64")
+
+
+def _late_declaration(calls, kargs, signatures, payloads):
+    if len(calls) == 4:
+        signatures[5] = "fp32"  # a later argument stops being an integer argument
+
+
+def _earlier_value(calls, kargs, signatures, payloads):
+    if len(calls) == 8:
+        kargs[1], payloads[1] = -5, pack(-5, "i32")  # already passed: never read again
+
+
+def _two_refusals(calls, kargs, signatures, payloads):
+    if len(calls) == 2:
+        payloads[11] = None  # would refuse at 11 ...
+        kargs[4] = 2**40  # ... but 4 comes first, with a packing refusal
+
+
+def _shorter(calls, kargs, signatures, payloads):
+    if len(calls) == 5:
+        del payloads[10:]  # the payload list ends before a later index
+
+
+def _repaired(calls, kargs, signatures, payloads):
+    if len(calls) == 1:
+        payloads[3] = b"\0\0\0\0"
+    if len(calls) == 3:
+        payloads[3] = pack(kargs[3], "i32")  # wrong while 0 to 2 were read, right again at its turn
+
+
+MUTATIONS = (_late_payload, _late_value, _late_declaration, _earlier_value, _two_refusals, _shorter, _repaired)
+
+
+def _with_stateful_packer(monkeypatch, check, mutate):
+    calls = []
+    descriptor, kargs, signatures, payloads = launch()
+    original = sig._standard_scalar_bytes
+
+    def packer(value, declared):
+        calls.append((value, declared, list(kargs), list(signatures), list(payloads)))
+        mutate(calls, kargs, signatures, payloads)
+        return original(value, declared)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sig, "scalar_bytes", packer)
+        answer = check(descriptor, kargs, signatures, payloads)
+    return answer, calls
+
+
+@pytest.mark.parametrize("mutate", MUTATIONS, ids=lambda fn: fn.__name__.strip("_"))
+def test_a_replaced_packer_that_changes_state_between_arguments_is_followed_in_order(monkeypatch, mutate):
+    expected = _with_stateful_packer(monkeypatch, reference, mutate)
+    before = _gate_statistics()
+    observed = _with_stateful_packer(monkeypatch, driver._attention_unsigned_scalars_reason, mutate)
+    assert observed == expected
+    assert len(expected[1]) >= 2  # the packer was asked, and changed state, in every one of these
+    if before is not None:
+        after = _native().attention_scalar_statistics()
+        assert after["hits"] == before["hits"] and after["misses"] == before["misses"] + 1
+
+
+def test_the_mutations_cover_a_pass_and_distinct_first_refusals(monkeypatch):
+    answers = [_with_stateful_packer(monkeypatch, reference, mutate)[0] for mutate in MUTATIONS]
+    assert answers.count(None) == 2 and len(set(answers)) == len(MUTATIONS) - 1
+
+
+# ---- The native gate (built images only) ----------------------------------------------------------
+
+
+def _native():
+    native = sig._binder_native
+    return native if native is not None and hasattr(native, "attention_scalars_gate") else None
+
+
+def _gate_statistics():
+    native = _native()
+    if native is None:
+        return None
+    driver._attention_unsigned_scalars_reason(*launch())  # selects the gate on first use
+    return native.attention_scalar_statistics() if driver._ATTENTION_SCALAR_GATE is not None else None
+
+
+@pytest.fixture
+def gate():
+    from native_helper_policy import require_selected_native
+
+    require_selected_native(sig._binder_native, "binder")
+    native = _native()
+    assert native is not None, "the built binder image has no attention scalar gate"
+    assert _gate_statistics() is not None, "the attention scalar gate declined its configuration"
+    return native
+
+
+def _counted(native, check, *arguments):
+    before = native.attention_scalar_statistics()
+    answer = check(*arguments)
+    after = native.attention_scalar_statistics()
+    return answer, after["hits"] - before["hits"], after["misses"] - before["misses"]
+
+
+def test_the_gate_takes_the_ordinary_launch_and_packs_nothing(gate, monkeypatch):
+    counter = CountingStruct()
+    monkeypatch.setattr(sig, "struct", counter)
+    for arguments in (launch(), tuple(tuple(part) if type(part) is list else part for part in launch())):
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *arguments) == (None, 1, 0)
+    signed = (["attention_signed_cells_v1", [0, 2], (1,), None], [5, -(2**31), 2**31 - 1], ["u32", "i64", "i32"])
+    payloads = [pack(v, d) for v, d in zip(signed[1], signed[2])]
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *signed, payloads) == (None, 1, 0)
+    assert counter.packs == 0
+
+
+def test_the_gate_leaves_the_storage_loop_to_the_check(gate):
+    descriptor, kargs, signatures, payloads = launch()
+    kargs.append(Tensorish(2**32 + 1))
+    signatures.append("*fp32")
+    payloads.append(None)
+    answer, hits, misses = _counted(
+        gate, driver._attention_unsigned_scalars_reason, descriptor, kargs, signatures, payloads
+    )
+    assert (hits, misses) == (1, 0)
+    assert answer == reference(descriptor, kargs, signatures, payloads) and "storage of" in answer
+
+
+def _decline_cases():
+    def edit(position, **changes):
+        def build():
+            descriptor, kargs, signatures, payloads = launch()
+            descriptor = list(descriptor)  # launch() shares its descriptor between calls
+            parts = {"descriptor": descriptor, "kargs": kargs, "signatures": signatures, "payloads": payloads}
+            for name, value in changes.items():
+                parts[name][position] = value
+            return descriptor, kargs, signatures, payloads
+
+        return build
+
+    cases = {
+        "integer subclass": edit(3, kargs=Whole(4)),
+        "bool": edit(1, kargs=True),
+        "float": edit(1, kargs=1.0),
+        "out of range": edit(4, kargs=2**31, payloads=b"\0\0\0\x80"),
+        "negative unsigned": edit(4, kargs=-1, payloads=pack(-1, "i32")),
+        "beyond 64 bits": edit(4, kargs=2**70),
+        "changed value": edit(2, kargs=511),
+        "payload width": edit(2, payloads=pack(512, "i64")),
+        "payload subclass": edit(2, payloads=Raw(pack(512, "i32"))),
+        "payload bytearray": edit(2, payloads=bytearray(pack(512, "i32"))),
+        "payload missing": edit(2, payloads=None),
+        "declaration subclass": edit(2, signatures=Name("i32")),
+        "declaration other": edit(2, signatures="i16"),
+        "declaration tuple": edit(2, signatures=("i32",)),
+        "wide declaration": edit(2, signatures="u64"),
+        "tag": edit(0, descriptor="other"),
+        "tag subclass": edit(0, descriptor=Name("attention_unsigned_scalars_v1")),
+        "group index bool": edit(1, descriptor=[True]),
+        "group index outside": edit(1, descriptor=[14]),
+        "group index negative": edit(2, descriptor=[-1]),
+        "group set": edit(2, descriptor={1}),
+    }
+
+    def short_payloads():
+        descriptor, kargs, signatures, payloads = launch()
+        return descriptor, kargs, signatures, payloads[:-1]
+
+    def short_signatures():
+        descriptor, kargs, signatures, payloads = launch()
+        return descriptor, kargs, signatures[:5], payloads
+
+    class Listing(list):
+        pass
+
+    def subclassed_arguments():
+        descriptor, kargs, signatures, payloads = launch()
+        return descriptor, Listing(kargs), signatures, payloads
+
+    def long_descriptor():
+        descriptor, kargs, signatures, payloads = launch()
+        return descriptor + [None], kargs, signatures, payloads
+
+    cases.update(
+        {
+            "short payloads": short_payloads,
+            "short signatures": short_signatures,
+            "argument list subclass": subclassed_arguments,
+            "descriptor arity": long_descriptor,
+        }
+    )
+    return cases
+
+
+@pytest.mark.parametrize("name", sorted(_decline_cases()))
+def test_the_gate_declines_what_it_cannot_read_directly(gate, name):
+    build = _decline_cases()[name]
+    expected = reference(*build())
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *build()) == (expected, 0, 1)
+
+
+def test_the_gate_declines_a_replaced_packer_or_canonicaliser(gate, monkeypatch):
+    for name in ("scalar_bytes", "_canonical_type"):
+        original = getattr(sig, name)
+        calls = []
+
+        def replacement(*arguments, _original=original, _calls=calls):
+            _calls.append(arguments)
+            return _original(*arguments)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sig, name, replacement)
+            assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+        assert len(calls) == 14
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_a_packer_whose_code_was_changed_in_place(gate):
+    def louder(value, declared_type):
+        raise RuntimeError("changed in place")
+
+    original = sig._standard_scalar_bytes.__code__
+    sig._standard_scalar_bytes.__code__ = louder.__code__
+    try:
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch())[1:] == (0, 1)
+    finally:
+        sig._standard_scalar_bytes.__code__ = original
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+@pytest.mark.parametrize("name", ("EXACT_INTEGER_LAYOUT", "_standard_scalar_bytes", "_standard_canonical_type"))
+def test_the_gate_declines_a_replaced_provider_name(gate, monkeypatch, name):
+    replacement = dict(sig.EXACT_INTEGER_LAYOUT) if name == "EXACT_INTEGER_LAYOUT" else (lambda *a: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(sig, name, replacement)
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_a_replaced_name_the_check_reads(gate, monkeypatch):
+    seen = []
+
+    def length(value):
+        seen.append(type(value))
+        return len(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "len", length, raising=False)
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert seen  # the replacement was asked, as the statements it stands in ask it
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "_ATTENTION_SCALAR_TAGS", ("attention_unsigned_scalars_v1",))
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_a_replaced_import_or_module(gate, monkeypatch):
+    import builtins
+    import sys
+    import types
+
+    imported = []
+    original = builtins.__import__
+
+    def importer(name, *rest, **named):
+        imported.append(name)
+        return original(name, *rest, **named)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", importer)
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert "triton_msl.backend._launch_signature" in imported
+
+    stand_in = types.ModuleType(sig.__name__)
+    stand_in.__dict__.update(vars(sig))
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, sig.__name__, stand_in)
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+
+    asked = []
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sig,
+            "__getattr__",
+            lambda name: asked.append(name) or (_ for _ in ()).throw(AttributeError(name)),
+            raising=False,
+        )
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert asked == ["__path__"]  # what the import statement asks a module for; the gate must not hide it
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_while_the_check_is_traced(gate):
+    import sys
+
+    lines = []
+
+    def tracer(frame, event, argument):
+        if frame.f_code is driver._attention_unsigned_scalars_reason.__code__:
+            lines.append(frame.f_lineno)
+            return tracer
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+    finally:
+        sys.settrace(previous)
+    assert (answer, hits, misses) == (None, 0, 1) and len(lines) > 60
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_sweep_reaches_both_the_gate_and_the_statements(gate):
+    answer, hits, misses = None, 0, 0
+    before = gate.attention_scalar_statistics()
+    for descriptor, kargs, signatures, payloads in cases():
+        assert driver._attention_unsigned_scalars_reason(descriptor, kargs, signatures, payloads) == reference(
+            descriptor, kargs, signatures, payloads
+        )
+    after = gate.attention_scalar_statistics()
+    assert after["hits"] - before["hits"] > 50 and after["misses"] - before["misses"] > 500
+
+
+def test_the_gate_declines_while_the_check_is_monitored(gate):
+    import sys
+
+    monitoring = sys.monitoring
+    tool, code, lines = monitoring.DEBUGGER_ID, driver._attention_unsigned_scalars_reason.__code__, []
+    monitoring.use_tool_id(tool, "attention-scalar-gate-test")
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, lambda code, line: lines.append(line))
+        monitoring.set_local_events(tool, code, monitoring.events.LINE)
+        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+    finally:
+        monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+    assert (answer, hits, misses) == (None, 0, 1) and len(lines) > 60
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_a_spec_the_import_statement_would_wait_on(gate, monkeypatch):
+    import types
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sig.__spec__, "_initializing", True)
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    asked = []
+
+    class Spec(types.SimpleNamespace):
+        @property
+        def _initializing(self):
+            asked.append("_initializing")
+            return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sig, "__spec__", Spec(name=sig.__name__))
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    assert asked == ["_initializing"]
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)

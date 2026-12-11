@@ -14,6 +14,11 @@ typedef struct {
     PyObject *dict, *proxy, *packing;
 } Recipe;
 typedef struct { PyTypeObject *type; unsigned int version; } TypeProof;
+/* Objects the attention scalar gate holds: the check it stands in for, the names the
+ * replaced statements read, and what their import statement reads. */
+enum { A_FN, A_FN_KEY, A_CODE, A_G, A_B, A_IMPORT_KEY, A_IMPORT, A_MODULE_NAME, A_MODULE,
+       A_SPEC_KEY, A_SPEC, A_SPEC_TYPE, A_INIT_KEY, A_GETATTR_KEY, A_PATH_KEY, A_CODE0, A_CODE1,
+       A_KEYS, A_VALUES=A_KEYS+8, A_PKEYS=A_VALUES+8, A_PROVIDERS=A_PKEYS+5, A_COUNT=A_PROVIDERS+5 };
 typedef struct {
     PyObject *globals, *builtins, *bind, *bind_code, *plan_type;
     PyObject *fallback, *fallback_code;
@@ -28,6 +33,8 @@ typedef struct {
     TypeProof scalar_owners[8];
     unsigned long long scalar_hits,scalar_misses;
     PyObject *key_census; /* Owned callback-free native key-domain helper. */
+    PyObject *att[A_COUNT]; unsigned int att_spec_version; int att_ready;
+    unsigned long long att_hits,att_misses;
 } State;
 static const char *binding_names[] = {
     "type", "len", "isinstance", "getattr", "callable", "enumerate", "zip",
@@ -508,7 +515,218 @@ static PyObject *scalar_statistics(PyObject *module, PyObject *unused) {
     return Py_BuildValue("{s:K,s:K}","hits",s->scalar_hits,"misses",s->scalar_misses);
 }
 
+/* Optional attention scalar-domain proof (driver._attention_unsigned_scalars_reason, the
+ * statements before its storage loop). It answers only "every one of those statements would
+ * pass without running any code but the interpreter's own": exact built-in containers,
+ * built-in int arguments, str declarations and bytes payloads, under the unreplaced packer,
+ * canonicaliser, names and import. Nothing here calls back into Python or releases the GIL,
+ * so a decline has observed nothing and the complete statements run from their first one:
+ * the values read, their order and the first refusal are the statements' own. */
+static const char *attention_names[8] = {
+    "type", "tuple", "list", "len", "int", "str", "bytes", "_ATTENTION_SCALAR_TAGS"
+};
+static const char *attention_providers[5] = {
+    "scalar_bytes", "_standard_scalar_bytes", "_canonical_type", "_standard_canonical_type",
+    "EXACT_INTEGER_LAYOUT"
+};
+static const char *attention_tags[2] = {"attention_unsigned_scalars_v1", "attention_signed_cells_v1"};
+static PyObject *attention_named(PyObject **a, int i) {
+    PyObject *v=PyDict_GetItemWithError(a[A_G],a[A_KEYS+i]);
+    return v ? v : PyDict_GetItemWithError(a[A_B],a[A_KEYS+i]);
+}
+/* The import statement asks the spec whether its module is still initializing. */
+static int attention_spec_settled(State *s, PyObject **a, PyObject *spec) {
+    PyTypeObject *type=Py_TYPE(spec);
+    if ((PyObject *)type!=a[A_SPEC_TYPE] || !s->att_spec_version ||
+        type->tp_version_tag!=s->att_spec_version || type->tp_getattro!=PyObject_GenericGetAttr) return 0;
+    PyObject *dict=PyObject_GenericGetDict(spec,NULL);
+    if (!dict) { PyErr_Clear(); return 0; }
+    int ok=0;
+    if (exact_keys(s,dict)) {
+        PyObject *flag=PyDict_GetItemWithError(dict,a[A_INIT_KEY]);
+        ok = flag==Py_False;
+    }
+    Py_DECREF(dict); return ok;
+}
+static PyObject *attention_configure(PyObject *module, PyObject *fn) {
+    State *s=PyModule_GetState(module);
+    /* Without the shared key census every check would walk sys.modules: not worth taking. */
+    if (s->att_ready || !s->key_census || !PyFunction_Check(fn)) Py_RETURN_FALSE;
+    PyObject *a[A_COUNT]={0}; int admitted=0; unsigned int version=0;
+    PyObject *g=PyFunction_GET_GLOBALS(fn), *b=((PyFunctionObject *)fn)->func_builtins;
+    if (!exact_keys(s,g) || !exact_keys(s,b)) Py_RETURN_FALSE;
+    PyObject *builtins=PyImport_AddModule("builtins"); if (!builtins) return NULL;
+    a[A_FN]=Py_NewRef(fn); a[A_CODE]=Py_NewRef(PyFunction_GET_CODE(fn)); a[A_G]=Py_NewRef(g); a[A_B]=Py_NewRef(b);
+    a[A_FN_KEY]=PyUnicode_FromString("_attention_unsigned_scalars_reason");
+    a[A_IMPORT_KEY]=PyUnicode_FromString("__import__");
+    a[A_MODULE_NAME]=PyUnicode_FromString("triton_msl.backend._launch_signature");
+    a[A_SPEC_KEY]=PyUnicode_FromString("__spec__"); a[A_INIT_KEY]=PyUnicode_FromString("_initializing");
+    a[A_GETATTR_KEY]=PyUnicode_FromString("__getattr__"); a[A_PATH_KEY]=PyUnicode_FromString("__path__");
+    if (!a[A_FN_KEY] || !a[A_IMPORT_KEY] || !a[A_MODULE_NAME] || !a[A_SPEC_KEY] || !a[A_INIT_KEY] ||
+        !a[A_GETATTR_KEY] || !a[A_PATH_KEY]) goto done;
+    if (PyDict_GetItemWithError(g,a[A_FN_KEY])!=fn) goto done;
+    PyObject *types[8]={ (PyObject *)&PyType_Type,(PyObject *)&PyTuple_Type,(PyObject *)&PyList_Type,NULL,
+        (PyObject *)&PyLong_Type,(PyObject *)&PyUnicode_Type,(PyObject *)&PyBytes_Type,NULL };
+    for (int i=0;i<8;i++) {
+        a[A_KEYS+i]=PyUnicode_FromString(attention_names[i]); if (!a[A_KEYS+i]) goto done;
+        PyObject *v=attention_named(a,i);
+        if (!v) goto done;
+        if (types[i]) { if (v!=types[i]) goto done; }
+        else if (i==3) {
+            if (!PyCFunction_Check(v) || PyCFunction_GET_SELF(v)!=builtins ||
+                strcmp(((PyCFunctionObject *)v)->m_ml->ml_name,"len")) goto done;
+        } else {
+            if (!PyTuple_CheckExact(v) || PyTuple_GET_SIZE(v)!=2) goto done;
+            for (int k=0;k<2;k++) {
+                PyObject *tag=PyTuple_GET_ITEM(v,k);
+                if (!PyUnicode_CheckExact(tag) || PyUnicode_CompareWithASCIIString(tag,attention_tags[k])) goto done;
+            }
+        }
+        a[A_VALUES+i]=Py_NewRef(v);
+    }
+    PyObject *import=PyDict_GetItemWithError(b,a[A_IMPORT_KEY]);
+    if (!import || !PyCFunction_Check(import) || PyCFunction_GET_SELF(import)!=builtins ||
+        strcmp(((PyCFunctionObject *)import)->m_ml->ml_name,"__import__")) goto done;
+    a[A_IMPORT]=Py_NewRef(import);
+    PyObject *modules=PyImport_GetModuleDict();
+    if (!exact_keys(s,modules)) goto done;
+    PyObject *owner=PyDict_GetItemWithError(modules,a[A_MODULE_NAME]);
+    if (!owner || !PyModule_CheckExact(owner)) goto done;
+    PyObject *entries=PyModule_GetDict(owner);
+    if (!exact_keys(s,entries) || PyDict_GetItemString(entries,"_binder_native")!=module ||
+        PyDict_GetItemWithError(entries,a[A_GETATTR_KEY]) || PyDict_GetItemWithError(entries,a[A_PATH_KEY])) goto done;
+    a[A_MODULE]=Py_NewRef(owner);
+    PyObject *spec=PyDict_GetItemWithError(entries,a[A_SPEC_KEY]);
+    if (!spec || !PyUnstable_Type_AssignVersionTag(Py_TYPE(spec))) goto done;
+    a[A_SPEC]=Py_NewRef(spec); a[A_SPEC_TYPE]=Py_NewRef((PyObject *)Py_TYPE(spec));
+    version=Py_TYPE(spec)->tp_version_tag;
+    for (int i=0;i<5;i++) {
+        a[A_PKEYS+i]=PyUnicode_FromString(attention_providers[i]); if (!a[A_PKEYS+i]) goto done;
+        PyObject *v=PyDict_GetItemWithError(entries,a[A_PKEYS+i]);
+        if (!v) goto done;
+        a[A_PROVIDERS+i]=Py_NewRef(v);
+    }
+    /* The statements take their short way only under the unreplaced packer and canonicaliser. */
+    if (a[A_PROVIDERS]!=a[A_PROVIDERS+1] || a[A_PROVIDERS+2]!=a[A_PROVIDERS+3] ||
+        !PyFunction_Check(a[A_PROVIDERS]) || !PyFunction_Check(a[A_PROVIDERS+2]) ||
+        Py_TYPE(a[A_PROVIDERS+4])!=&PyDictProxy_Type) goto done;
+    a[A_CODE0]=Py_NewRef(PyFunction_GET_CODE(a[A_PROVIDERS]));
+    a[A_CODE1]=Py_NewRef(PyFunction_GET_CODE(a[A_PROVIDERS+2]));
+    /* The layout the short way reads, compared once here with the one this file encodes. */
+    static const char *layouts[4]={"i32","u32","i64","u64"};
+    if (PyMapping_Size(a[A_PROVIDERS+4])!=4) goto done;
+    for (int i=0;i<4;i++) {
+        PyObject *entry=PyMapping_GetItemString(a[A_PROVIDERS+4],layouts[i]);
+        int same = entry && PyTuple_CheckExact(entry) && PyTuple_GET_SIZE(entry)==2 &&
+            PyLong_CheckExact(PyTuple_GET_ITEM(entry,0)) &&
+            PyLong_AsLong(PyTuple_GET_ITEM(entry,0))==(i<2?4:8) &&
+            PyTuple_GET_ITEM(entry,1)==((i&1)?Py_False:Py_True);
+        Py_XDECREF(entry); if (!same) goto done;
+    }
+    s->att_spec_version=version;
+    memcpy(s->att,a,sizeof(a)); memset(a,0,sizeof(a));
+    if (!attention_spec_settled(s,s->att,s->att[A_SPEC])) {
+        memcpy(a,s->att,sizeof(a)); memset(s->att,0,sizeof(a)); s->att_spec_version=0; goto done;
+    }
+    s->att_ready=admitted=1;
+done:
+    for (int i=0;i<A_COUNT;i++) Py_XDECREF(a[i]);
+    if (PyErr_Occurred()) return NULL;
+    return PyBool_FromLong(admitted);
+}
+static int attention_holds(State *s) {
+    PyObject **a=s->att;
+    if (!exact_keys(s,a[A_G]) || !exact_keys(s,a[A_B]) ||
+        PyFunction_GET_CODE(a[A_FN])!=a[A_CODE] || PyDict_GetItemWithError(a[A_G],a[A_FN_KEY])!=a[A_FN]) return 0;
+    for (int i=0;i<8;i++) if (attention_named(a,i)!=a[A_VALUES+i]) return 0;
+    /* What ``from triton_msl.backend._launch_signature import ...`` reads, in a state where
+       reading it runs nothing: the built-in importer, the module itself in sys.modules with a
+       settled spec, no module __getattr__ or __path__, and the five names as they were. */
+    if (PyDict_GetItemWithError(a[A_B],a[A_IMPORT_KEY])!=a[A_IMPORT]) return 0;
+    PyObject *modules=PyImport_GetModuleDict();
+    if (!exact_keys(s,modules) || PyDict_GetItemWithError(modules,a[A_MODULE_NAME])!=a[A_MODULE]) return 0;
+    PyObject *entries=PyModule_GetDict(a[A_MODULE]);
+    if (!exact_keys(s,entries) || PyDict_GetItemWithError(entries,a[A_GETATTR_KEY]) ||
+        PyDict_GetItemWithError(entries,a[A_PATH_KEY]) ||
+        PyDict_GetItemWithError(entries,a[A_SPEC_KEY])!=a[A_SPEC] ||
+        !attention_spec_settled(s,a,a[A_SPEC])) return 0;
+    for (int i=0;i<5;i++) if (PyDict_GetItemWithError(entries,a[A_PKEYS+i])!=a[A_PROVIDERS+i]) return 0;
+    return PyFunction_GET_CODE(a[A_PROVIDERS])==a[A_CODE0] && PyFunction_GET_CODE(a[A_PROVIDERS+2])==a[A_CODE1];
+}
+static int attention_admit(State *s, PyObject *const *args) {
+    if (!s->att_ready) return 0;
+    PyThreadState *thread=PyThreadState_Get();
+    if (thread->c_tracefunc || thread->c_profilefunc) return 0;
+    _PyCoMonitoringData *monitor=((PyCodeObject *)s->att[A_CODE])->_co_monitoring;
+    if (monitor) for (int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
+        if (monitor->active_monitors.tools[i]) return 0;
+    for (int i=0;i<4;i++) if (!PyList_CheckExact(args[i]) && !PyTuple_CheckExact(args[i])) return 0;
+    PyObject *descriptor=args[0], *values=args[1], *declarations=args[2], *payloads=args[3];
+    if (PySequence_Fast_GET_SIZE(descriptor)!=4) return 0;
+    PyObject *tag=PySequence_Fast_GET_ITEM(descriptor,0), *tags=s->att[A_VALUES+7];
+    if (!PyUnicode_CheckExact(tag) || (PyUnicode_Compare(tag,PyTuple_GET_ITEM(tags,0)) &&
+        PyUnicode_Compare(tag,PyTuple_GET_ITEM(tags,1)))) return 0;
+    Py_ssize_t count=PySequence_Fast_GET_SIZE(values);
+    Py_ssize_t declared_count=PySequence_Fast_GET_SIZE(declarations), payload_count=PySequence_Fast_GET_SIZE(payloads);
+    /* Every index of both groups is checked before any argument, as the statements do. */
+    for (int g=1;g<3;g++) {
+        PyObject *group=PySequence_Fast_GET_ITEM(descriptor,g);
+        if (!PyList_CheckExact(group) && !PyTuple_CheckExact(group)) return 0;
+        for (Py_ssize_t k=0;k<PySequence_Fast_GET_SIZE(group);k++) {
+            PyObject *item=PySequence_Fast_GET_ITEM(group,k);
+            if (!PyLong_CheckExact(item)) return 0;
+            Py_ssize_t index=PyLong_AsSsize_t(item);
+            if (index==-1 && PyErr_Occurred()) { PyErr_Clear(); return 0; }
+            if (index<0 || index>=count || index>=declared_count || index>=payload_count) return 0;
+        }
+    }
+    for (int g=1;g<3;g++) {
+        PyObject *group=PySequence_Fast_GET_ITEM(descriptor,g);
+        long long lowest = g==1 ? 0 : -2147483648LL;
+        for (Py_ssize_t k=0;k<PySequence_Fast_GET_SIZE(group);k++) {
+            Py_ssize_t index=PyLong_AsSsize_t(PySequence_Fast_GET_ITEM(group,k));
+            PyObject *declared=PySequence_Fast_GET_ITEM(declarations,index);
+            PyObject *value=PySequence_Fast_GET_ITEM(values,index);
+            PyObject *captured=PySequence_Fast_GET_ITEM(payloads,index);
+            if (!PyUnicode_CheckExact(declared) || !PyLong_CheckExact(value) || !PyBytes_CheckExact(captured)) return 0;
+            Py_ssize_t width; int is_signed;
+            if (!PyUnicode_CompareWithASCIIString(declared,"i32")) { width=4; is_signed=1; }
+            else if (!PyUnicode_CompareWithASCIIString(declared,"u32")) { width=4; is_signed=0; }
+            else if (!PyUnicode_CompareWithASCIIString(declared,"i64")) { width=8; is_signed=1; }
+            else if (!PyUnicode_CompareWithASCIIString(declared,"u64")) { width=8; is_signed=0; }
+            else return 0;
+            if (PyBytes_GET_SIZE(captured)!=width) return 0;
+            int overflow=0; long long number=PyLong_AsLongLongAndOverflow(value,&overflow);
+            if (overflow) return 0;
+            if (number==-1 && PyErr_Occurred()) { PyErr_Clear(); return 0; }
+            if (number<lowest || number>=2147483648LL) return 0;
+            const unsigned char *bytes=(const unsigned char *)PyBytes_AS_STRING(captured);
+            uint64_t bits=0;
+            for (Py_ssize_t j=0;j<width;j++) bits|=(uint64_t)bytes[j]<<(8*j);
+            if (is_signed) {
+                long long decoded = width==4 ? (long long)(int32_t)(uint32_t)bits : (long long)(int64_t)bits;
+                if (decoded!=number) return 0;
+            } else if (number<0 || bits!=(uint64_t)number) return 0;
+        }
+    }
+    /* Current providers last, after all non-observing structure, as scalar_admit does. */
+    return attention_holds(s);
+}
+static PyObject *attention_gate(PyObject *module, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs!=4) {PyErr_SetString(PyExc_TypeError,"attention_scalars_gate requires descriptor, arguments, declarations and payloads");return NULL;}
+    State *s=PyModule_GetState(module);
+    if (attention_admit(s,args)) {s->att_hits++;Py_RETURN_TRUE;}
+    s->att_misses++;Py_RETURN_NONE;
+}
+static PyObject *attention_statistics(PyObject *module, PyObject *unused) {
+    State *s=PyModule_GetState(module);
+    return Py_BuildValue("{s:K,s:K}","hits",s->att_hits,"misses",s->att_misses);
+}
+
 static PyMethodDef methods[]={
+    {"configure_attention_scalars",attention_configure,METH_O,NULL},
+    {"attention_scalars_gate",(PyCFunction)(void(*)(void))attention_gate,METH_FASTCALL,NULL},
+    {"attention_scalar_statistics",attention_statistics,METH_NOARGS,NULL},
     {"configure_scalar",scalar_configure,METH_O,NULL},
     {"scalar_gate",(PyCFunction)(void(*)(void))scalar_gate,METH_FASTCALL,NULL},
     {"scalar_statistics",scalar_statistics,METH_NOARGS,NULL},
@@ -518,7 +736,8 @@ static PyMethodDef methods[]={
     {"bind_flat",(PyCFunction)(void(*)(void))bind_flat,METH_FASTCALL,NULL}, {NULL,NULL,0,NULL}
 };
 static int traverse(PyObject *module,visitproc visit,void *arg) {
-    State *s=PyModule_GetState(module); Py_VISIT(s->scalar_fn);Py_VISIT(s->scalar_code);Py_VISIT(s->scalar_g);Py_VISIT(s->scalar_b);
+    State *s=PyModule_GetState(module); for(int i=0;i<A_COUNT;i++)Py_VISIT(s->att[i]);
+    Py_VISIT(s->scalar_fn);Py_VISIT(s->scalar_code);Py_VISIT(s->scalar_g);Py_VISIT(s->scalar_b);
     for(int i=0;i<14;i++){Py_VISIT(s->scalar_keys[i]);Py_VISIT(s->scalar_values[i]);}
     for(int i=0;i<3;i++)Py_VISIT(s->scalar_attrs[i]);
     for(int i=0;i<8;i++)Py_VISIT(s->scalar_owners[i].type);
@@ -529,7 +748,8 @@ static int traverse(PyObject *module,visitproc visit,void *arg) {
     for(int i=0;i<16;i++){Py_VISIT(s->keys[i]);Py_VISIT(s->expected[i]);Py_VISIT(s->types[i].type);}return 0;
 }
 static int clear(PyObject *module) {
-    State *s=PyModule_GetState(module);Py_CLEAR(s->scalar_fn);Py_CLEAR(s->scalar_code);Py_CLEAR(s->scalar_g);Py_CLEAR(s->scalar_b);
+    State *s=PyModule_GetState(module);s->att_ready=0;for(int i=0;i<A_COUNT;i++)Py_CLEAR(s->att[i]);
+    Py_CLEAR(s->scalar_fn);Py_CLEAR(s->scalar_code);Py_CLEAR(s->scalar_g);Py_CLEAR(s->scalar_b);
     for(int i=0;i<14;i++){Py_CLEAR(s->scalar_keys[i]);Py_CLEAR(s->scalar_values[i]);}
     for(int i=0;i<3;i++)Py_CLEAR(s->scalar_attrs[i]);
     for(int i=0;i<8;i++)Py_CLEAR(s->scalar_owners[i].type);
