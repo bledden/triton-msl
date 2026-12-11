@@ -355,25 +355,28 @@ def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_pay
     signed (``attention_signed_cells_v1``), at most 2**31 elements on either side.
     """
     try:
-        if (
-            type(descriptor) not in (tuple, list)
-            or len(descriptor) != 4
-            or descriptor[0] not in _ATTENTION_SCALAR_TAGS
-            or any(
-                type(group) not in (tuple, list)
-                or any(type(index) is not int or not 0 <= index < len(kargs) for index in group)
-                for group in descriptor[1:3]
-            )
-        ):
+        if type(descriptor) not in (tuple, list) or len(descriptor) != 4 or descriptor[0] not in _ATTENTION_SCALAR_TAGS:
             return "the scalar-domain descriptor is missing or malformed"
-        from triton_msl.backend import _launch_signature
-        from triton_msl.backend._launch_signature import scalar_bytes
-
+        # Plain loops, in the order the nested generators took: this runs on every launch.
+        for group in descriptor[1:3]:
+            if type(group) not in (tuple, list):
+                return "the scalar-domain descriptor is missing or malformed"
+            for index in group:
+                if type(index) is not int or not 0 <= index < len(kargs):
+                    return "the scalar-domain descriptor is missing or malformed"
         # Read on every check: a replaced packer or canonicaliser is asked about every argument.
+        # One import statement, because each one is paid on every launch.
+        from triton_msl.backend._launch_signature import (
+            EXACT_INTEGER_LAYOUT,
+            _canonical_type,
+            _standard_canonical_type,
+            _standard_scalar_bytes,
+            scalar_bytes,
+        )
+
         exact = (
-            _launch_signature.EXACT_INTEGER_LAYOUT
-            if scalar_bytes is _launch_signature._standard_scalar_bytes
-            and _launch_signature._canonical_type is _launch_signature._standard_canonical_type
+            EXACT_INTEGER_LAYOUT
+            if scalar_bytes is _standard_scalar_bytes and _canonical_type is _standard_canonical_type
             else None
         )
         for lowest, group in ((0, descriptor[1]), (-(1 << 31), descriptor[2])):
@@ -411,6 +414,8 @@ def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_pay
                         + (". Pass a view with non-negative strides" if value < 0 and not lowest else "")
                     )
         for index, argument in enumerate(kargs):
+            if type(argument) is int:
+                continue  # a built-in int has no storage; most arguments of a launch are one
             if hasattr(argument, "untyped_storage"):
                 elements = argument.untyped_storage().nbytes() // argument.element_size()
                 before = int(argument.storage_offset())
