@@ -442,7 +442,7 @@ def _gate_statistics():
 
 @pytest.fixture
 def gate():
-    from native_helper_policy import require_selected_native
+    from tests.native_helper_policy import require_selected_native
 
     require_selected_native(sig._binder_native, "binder")
     native = _native()
