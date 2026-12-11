@@ -7,6 +7,7 @@
 #define Py_BUILD_CORE
 #include "internal/pycore_instruments.h"
 #include "internal/pycore_interp.h"
+#include "internal/pycore_interpframe.h"
 #undef Py_BUILD_CORE
 #include <stdint.h>
 #include <string.h>
@@ -36,6 +37,7 @@ typedef struct {
     PyObject *key_census; /* Owned callback-free native key-domain helper. */
     PyObject *att[A_COUNT]; unsigned int att_spec_version; int att_ready;
     unsigned long long att_hits,att_misses;
+    vectorcallfunc att_vectorcall;
 } State;
 static const char *binding_names[] = {
     "type", "len", "isinstance", "getattr", "callable", "enumerate", "zip",
@@ -655,7 +657,7 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
             PyTuple_GET_ITEM(entry,1)!=((i&1)?Py_False:Py_True)) goto done;
         a[A_LVALUES+i]=Py_NewRef(entry);
     }
-    s->att_spec_version=version;
+    s->att_spec_version=version; s->att_vectorcall=((PyFunctionObject *)fn)->vectorcall;
     memcpy(s->att,a,sizeof(a)); memset(a,0,sizeof(a));
     if (!attention_spec_settled(s,s->att,s->att[A_SPEC])) {
         memcpy(a,s->att,sizeof(a)); memset(s->att,0,sizeof(a)); s->att_spec_version=0; goto done;
@@ -694,13 +696,23 @@ static int attention_admit(State *s, PyObject *const *args) {
     args++;
     PyThreadState *thread=PyThreadState_Get();
     if (thread->c_tracefunc || thread->c_profilefunc) return 0;
+    /* Calling the statements pushes a frame: it can meet the recursion limit, a replaced
+       frame evaluator or a replaced call entry, and the caller's own CALL can be monitored. */
+    if (thread->py_recursion_remaining<2 ||
+        _PyInterpreterState_GetEvalFrameFunc(thread->interp)!=_PyEval_EvalFrameDefault ||
+        ((PyFunctionObject *)s->att[A_FN])->vectorcall!=s->att_vectorcall) return 0;
     /* The statements are not running yet, so their code may not carry the interpreter's
-       current events: read those, then the code's own. */
+       current events: read those, then the code's own, then the calling code's. */
     for (int i=0;i<_PY_MONITORING_UNGROUPED_EVENTS;i++)
         if (thread->interp->monitors.tools[i]) return 0;
-    _PyCoMonitoringData *monitor=((PyCodeObject *)s->att[A_CODE])->_co_monitoring;
-    if (monitor) for (int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
-        if (monitor->local_monitors.tools[i] || monitor->active_monitors.tools[i]) return 0;
+    _PyInterpreterFrame *frame=thread->current_frame;
+    if (!frame || !PyCode_Check(PyStackRef_AsPyObjectBorrow(frame->f_executable))) return 0;
+    PyCodeObject *codes[2]={(PyCodeObject *)s->att[A_CODE],_PyFrame_GetCode(frame)};
+    for (int c=0;c<2;c++) {
+        _PyCoMonitoringData *monitor=codes[c]->_co_monitoring;
+        if (monitor) for (int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
+            if (monitor->local_monitors.tools[i] || monitor->active_monitors.tools[i]) return 0;
+    }
     for (int i=0;i<4;i++) if (!PyList_CheckExact(args[i]) && !PyTuple_CheckExact(args[i])) return 0;
     PyObject *descriptor=args[0], *values=args[1], *declarations=args[2], *payloads=args[3];
     if (PySequence_Fast_GET_SIZE(descriptor)!=4) return 0;

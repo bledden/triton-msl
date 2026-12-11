@@ -839,38 +839,64 @@ def test_a_copy_of_the_check_with_other_statements_runs_those_statements(gate):
 
 FRESH = r"""
 import gc, json, sys, types
-import test_attention_scalar_check_exact_integers as t
-from triton_msl.backend import _launch_signature as sig, driver
+from triton_msl.backend import _launch_signature as sig
 asked = []
-case = sys.argv[1]
-if case == "layout with its own get":
-    class Layout(dict):
-        def get(self, key, default=None):
-            asked.append(key)
-            return dict.get(self, key, default)
-    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType(Layout(sig.EXACT_INTEGER_LAYOUT))
-elif case == "layout without u64":
-    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType({"i32": (4, True), "u32": (4, False), "i64": (8, True), "x": (8, False)})
-elif case == "layout with a wide width":
-    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType({"i32": (2**70, True), "u32": (4, False), "i64": (8, True), "u64": (8, False)})
-elif case == "layout that is not a proxy":
-    class Layout(dict):
-        def get(self, key, default=None):
-            asked.append(key)
-            return dict.get(self, key, default)
-    sig.EXACT_INTEGER_LAYOUT = Layout(sig.EXACT_INTEGER_LAYOUT)
-elif case == "spec type with a descriptor":
-    class Flag:
-        def __get__(self, instance, owner):
-            asked.append("_initializing")
-            return False
-        def __set__(self, instance, value):
-            instance.__dict__["_initializing"] = value
-    type(sig.__spec__)._initializing = Flag()
-elif case in ("ordinary", "import times"):
-    pass
-else:
-    raise SystemExit("unknown case " + case)
+case, when = sys.argv[1], sys.argv[2]
+
+
+def replace():
+    if case == "layout with its own get":
+        class Layout(dict):
+            def get(self, key, default=None):
+                asked.append(key)
+                return dict.get(self, key, default)
+        sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType(Layout(sig.EXACT_INTEGER_LAYOUT))
+    elif case == "layout without u64":
+        sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType(
+            {"i32": (4, True), "u32": (4, False), "i64": (8, True), "x": (8, False)}
+        )
+    elif case == "layout with a wide width":
+        sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType(
+            {"i32": (2**70, True), "u32": (4, False), "i64": (8, True), "u64": (8, False)}
+        )
+    elif case == "layout that is not a proxy":
+        class Layout(dict):
+            def get(self, key, default=None):
+                asked.append(key)
+                return dict.get(self, key, default)
+        sig.EXACT_INTEGER_LAYOUT = Layout(sig.EXACT_INTEGER_LAYOUT)
+    elif case == "spec type with a descriptor":
+        class Flag:
+            def __get__(self, instance, owner):
+                asked.append("_initializing")
+                return False
+            def __set__(self, instance, value):
+                instance.__dict__["_initializing"] = value
+        type(sig.__spec__)._initializing = Flag()
+    elif case in ("statements replaced", "statements code replaced"):
+        from triton_msl.backend import driver
+
+        def mine(descriptor, kargs, signatures, scalar_payloads):
+            asked.append(len(kargs))
+            return "refused by the stand-in"
+
+        if case == "statements replaced":
+            # With the one name of the driver's that the statements read, as a caller could import it.
+            globals()["_ATTENTION_SCALAR_TAGS"] = driver._ATTENTION_SCALAR_TAGS
+            driver._attention_scalar_statements = mine
+        else:
+            driver._attention_scalar_statements.__code__ = mine.__code__
+            driver._attention_scalar_statements.__globals__["asked"] = asked
+    elif case not in ("ordinary", "import times"):
+        raise SystemExit("unknown case " + case)
+
+
+if when == "before the driver is imported":
+    replace()
+import test_attention_scalar_check_exact_integers as t
+from triton_msl.backend import driver
+if when == "before the first launch":
+    replace()
 answers = []
 for _ in range(3):
     arguments = t.launch()
@@ -881,12 +907,13 @@ print(json.dumps({
     "answers": answers,
     "asked": asked,
     "selected": driver._ATTENTION_SCALAR_GATE is not None,
-    "statistics": native.attention_scalar_statistics() if native is not None and hasattr(native, "attention_scalar_statistics") else None,
+    "statistics": native.attention_scalar_statistics()
+    if native is not None and hasattr(native, "attention_scalar_statistics") else None,
 }))
 """
 
 
-def _fresh(case, *options):
+def _fresh(case, *options, when="before the first launch"):
     import json
     import os
     import subprocess
@@ -896,7 +923,7 @@ def _fresh(case, *options):
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join([here, *sys.path])
     done = subprocess.run(
-        [sys.executable, "-B", *options, "-c", FRESH, case],
+        [sys.executable, "-B", *options, "-c", FRESH, case, when],
         capture_output=True,
         text=True,
         env=environment,
@@ -912,6 +939,7 @@ def test_a_fresh_process_takes_the_gate(gate):
     assert record["answers"] == [[None, None]] * 3
 
 
+@pytest.mark.parametrize("when", ("before the driver is imported", "before the first launch"))
 @pytest.mark.parametrize(
     "case, asked",
     [
@@ -922,15 +950,97 @@ def test_a_fresh_process_takes_the_gate(gate):
         ("spec type with a descriptor", None),
     ],
 )
-def test_a_state_replaced_before_the_first_launch_is_seen_by_the_statements(gate, case, asked):
-    record, _ = _fresh(case)
+def test_a_state_replaced_early_is_seen_by_the_statements(gate, case, asked, when):
+    record, _ = _fresh(case, when=when)
     assert all(answer == expected for answer, expected in record["answers"]), record
     if asked is None:
-        # Once for every check's import statement (and once more where the gate is selected).
+        # Once for every check's import statement (and for the other imports of that module).
         assert set(record["asked"]) == {"_initializing"} and len(record["asked"]) >= 3
     else:
         assert record["asked"] == asked
     assert record["statistics"]["hits"] == 0
+
+
+@pytest.mark.parametrize("case", ("statements replaced", "statements code replaced"))
+def test_statements_replaced_before_the_first_launch_are_the_ones_called(gate, case):
+    record, _ = _fresh(case)
+    assert [answer for answer, _ in record["answers"]] == ["refused by the stand-in"] * 3
+    assert record["asked"] == [14] * 3 and record["statistics"]["hits"] == 0
+
+
+def _answers_by_depth(check, depths):
+    """The check's answer from ``depth`` frames further down, or the error that depth raises by itself."""
+    import sys
+
+    def dive(remaining):
+        if remaining:
+            return dive(remaining - 1)
+        return check(*arguments)
+
+    out = []
+    for depth in depths:
+        arguments = launch()  # built up here: building them needs as many frames as the check does
+        try:
+            out.append(dive(depth))
+        except RecursionError:
+            out.append("RecursionError before the check")
+    return out
+
+
+def test_the_gate_answers_as_the_statements_do_at_the_recursion_limit(gate, monkeypatch):
+    import sys
+
+    limit = sys.getrecursionlimit()
+    frame, here = sys._getframe(), 0
+    while frame is not None:
+        frame, here = frame.f_back, here + 1
+    depths = range(limit - here - 12, limit - here + 4)
+    with_gate = _answers_by_depth(driver._attention_unsigned_scalars_reason, depths)
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "_ATTENTION_SCALAR_GATE", None)
+        without = _answers_by_depth(driver._attention_unsigned_scalars_reason, depths)
+    assert with_gate == without
+    # The window crosses the limit: the check passes above it, refuses where its statements
+    # cannot be called, and is not reached below that.
+    assert without[0] is None and without[-1] == "RecursionError before the check"
+    assert "the scalar domain could not be evaluated (RecursionError)" in without
+
+
+def test_the_gate_declines_under_a_frame_evaluation_hook(gate):
+    internal = pytest.importorskip("_testinternalcapi")
+    if not hasattr(internal, "set_eval_frame_record"):
+        pytest.skip("this interpreter's test module has no frame-evaluation recorder")
+    names = []
+    internal.set_eval_frame_record(names)
+    try:
+        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+    finally:
+        internal.set_eval_frame_default()
+    assert (answer, hits, misses) == (None, 0, 1)
+    assert "_attention_scalar_statements" in names
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_while_its_caller_is_monitored(gate):
+    import sys
+
+    monitoring = sys.monitoring
+    tool, code, called = monitoring.OPTIMIZER_ID, driver._attention_unsigned_scalars_reason.__code__, []
+    monitoring.use_tool_id(tool, "attention-scalar-gate-caller")
+    try:
+        monitoring.register_callback(
+            tool, monitoring.events.CALL, lambda where, offset, callee, argument: called.append(callee)
+        )
+        monitoring.set_local_events(tool, code, monitoring.events.CALL)
+        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+    finally:
+        monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, monitoring.events.CALL, None)
+        monitoring.free_tool_id(tool)
+    assert (answer, hits, misses) == (None, 0, 1)
+    assert driver._attention_scalar_statements in called  # the call the gate would have hidden
+    assert driver._attention_unsigned_scalars_reason(*launch()) is None
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
 
 
 def test_the_import_time_report_keeps_its_line_for_every_check(gate):

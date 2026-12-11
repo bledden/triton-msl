@@ -469,10 +469,16 @@ def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_pay
         return f"the scalar domain could not be evaluated ({type(exc).__name__})"
 
 
-def _select_attention_scalar_gate():
+def _select_attention_scalar_gate(
+    _statements=_attention_scalar_statements, _code=_attention_scalar_statements.__code__
+):
+    # The defaults are the statements as this file defined them, taken when it did. The gate is
+    # configured for that function with that code and for nothing put in its place since: the
+    # check passes whatever the name holds now, and the gate answers only for the configured one.
+    # Selected on first use, not at import: importing the package must not load the binder.
     from ._launch_signature import _binder_native
 
-    if _binder_native is None:
+    if _binder_native is None or _statements.__code__ is not _code:
         return None
     configure = getattr(_binder_native, "configure_attention_scalars", None)
     if configure is None:
@@ -481,7 +487,7 @@ def _select_attention_scalar_gate():
     for entry, name in ((configure, "configure_attention_scalars"), (gate, "attention_scalars_gate")):
         if type(entry) is not BuiltinFunctionType or entry.__self__ is not _binder_native or entry.__name__ != name:
             return None
-    return gate if configure(_attention_scalar_statements) else None
+    return gate if configure(_statements) else None
 
 
 _ATTENTION_SCALAR_GATE = False
