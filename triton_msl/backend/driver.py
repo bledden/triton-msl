@@ -343,6 +343,74 @@ _ATTENTION_SIGNED_CELL_ELEMENTS = 1 << 31
 _ATTENTION_SCALAR_TAGS = ("attention_unsigned_scalars_v1", "attention_signed_cells_v1")
 
 
+def _attention_scalar_statements(descriptor, kargs, signatures, scalar_payloads):
+    """The scalar check before its storage loop: a refusal reason, else None. Raises what its statements raise.
+
+    A function of its own so that the native gate answers for exactly these statements, whoever
+    calls them, and so that the storage loop runs in the same frame whether or not the gate
+    answered.
+    """
+    if type(descriptor) not in (tuple, list) or len(descriptor) != 4 or descriptor[0] not in _ATTENTION_SCALAR_TAGS:
+        return "the scalar-domain descriptor is missing or malformed"
+    # Plain loops, in the order the nested generators took: this runs on every launch.
+    for group in descriptor[1:3]:
+        if type(group) not in (tuple, list):
+            return "the scalar-domain descriptor is missing or malformed"
+        for index in group:
+            if type(index) is not int or not 0 <= index < len(kargs):
+                return "the scalar-domain descriptor is missing or malformed"
+    # Read on every check: a replaced packer or canonicaliser is asked about every argument.
+    # One import statement, because each one is paid on every launch.
+    from triton_msl.backend._launch_signature import (
+        EXACT_INTEGER_LAYOUT,
+        _canonical_type,
+        _standard_canonical_type,
+        _standard_scalar_bytes,
+        scalar_bytes,
+    )
+
+    exact = (
+        EXACT_INTEGER_LAYOUT
+        if scalar_bytes is _standard_scalar_bytes and _canonical_type is _standard_canonical_type
+        else None
+    )
+    for lowest, group in ((0, descriptor[1]), (-(1 << 31), descriptor[2])):
+        for index in group:
+            declared = signatures[index]
+            if exact is not None and type(declared) is str:
+                layout = exact.get(declared)
+                if layout is not None:
+                    # A built-in int packs to the payload exactly when the payload has the
+                    # declared width and decodes to that int, so the bytes need not be built
+                    # again to compare them. Anything else takes the statements below.
+                    value = kargs[index]
+                    captured = scalar_payloads[index]
+                    if (
+                        type(value) is int
+                        and type(captured) is bytes
+                        and len(captured) == layout[0]
+                        and lowest <= value < 2147483648
+                        and int.from_bytes(captured, "little", signed=layout[1]) == value
+                    ):
+                        continue
+            if declared not in ("i32", "u32", "i64", "u64"):
+                return f"argument {index} is not an integer argument"
+            captured = scalar_payloads[index]
+            if type(captured) is not bytes or scalar_bytes(kargs[index], declared) != captured:
+                return f"argument {index} changed after its captured launch payload"
+            # The value the GPU reads, not what __int__ on a subclass reports.
+            value = int.from_bytes(captured, "little", signed=declared.startswith("i"))
+            if not lowest <= value < (1 << 31):
+                return (
+                    f"argument {index} is {value}; the template reads it as a 32-bit "
+                    + ("signed" if lowest else "unsigned")
+                    + " value, which is the source's only "
+                    + ("inside 32 bits" if lowest else "from 0 to 2**31 - 1")
+                    + (". Pass a view with non-negative strides" if value < 0 and not lowest else "")
+                )
+    return None
+
+
 def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_payloads):
     """Return a refusal reason for an attention launch the template would read differently, else None.
 
@@ -358,75 +426,18 @@ def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_pay
     try:
         if _ATTENTION_SCALAR_GATE is False:
             _ATTENTION_SCALAR_GATE = _select_attention_scalar_gate()
-        # The helper answers True only where every statement of this block would pass without
-        # running any code but the interpreter's own; on anything else it has observed nothing
-        # and the block runs from its first statement.
-        if (
-            _ATTENTION_SCALAR_GATE is None
-            or _ATTENTION_SCALAR_GATE(descriptor, kargs, signatures, scalar_payloads) is not True
-        ):
-            if (
-                type(descriptor) not in (tuple, list)
-                or len(descriptor) != 4
-                or descriptor[0] not in _ATTENTION_SCALAR_TAGS
-            ):
-                return "the scalar-domain descriptor is missing or malformed"
-            # Plain loops, in the order the nested generators took: this runs on every launch.
-            for group in descriptor[1:3]:
-                if type(group) not in (tuple, list):
-                    return "the scalar-domain descriptor is missing or malformed"
-                for index in group:
-                    if type(index) is not int or not 0 <= index < len(kargs):
-                        return "the scalar-domain descriptor is missing or malformed"
-            # Read on every check: a replaced packer or canonicaliser is asked about every argument.
-            # One import statement, because each one is paid on every launch.
-            from triton_msl.backend._launch_signature import (
-                EXACT_INTEGER_LAYOUT,
-                _canonical_type,
-                _standard_canonical_type,
-                _standard_scalar_bytes,
-                scalar_bytes,
-            )
-
-            exact = (
-                EXACT_INTEGER_LAYOUT
-                if scalar_bytes is _standard_scalar_bytes and _canonical_type is _standard_canonical_type
-                else None
-            )
-            for lowest, group in ((0, descriptor[1]), (-(1 << 31), descriptor[2])):
-                for index in group:
-                    declared = signatures[index]
-                    if exact is not None and type(declared) is str:
-                        layout = exact.get(declared)
-                        if layout is not None:
-                            # A built-in int packs to the payload exactly when the payload has the
-                            # declared width and decodes to that int, so the bytes need not be built
-                            # again to compare them. Anything else takes the statements below.
-                            value = kargs[index]
-                            captured = scalar_payloads[index]
-                            if (
-                                type(value) is int
-                                and type(captured) is bytes
-                                and len(captured) == layout[0]
-                                and lowest <= value < 2147483648
-                                and int.from_bytes(captured, "little", signed=layout[1]) == value
-                            ):
-                                continue
-                    if declared not in ("i32", "u32", "i64", "u64"):
-                        return f"argument {index} is not an integer argument"
-                    captured = scalar_payloads[index]
-                    if type(captured) is not bytes or scalar_bytes(kargs[index], declared) != captured:
-                        return f"argument {index} changed after its captured launch payload"
-                    # The value the GPU reads, not what __int__ on a subclass reports.
-                    value = int.from_bytes(captured, "little", signed=declared.startswith("i"))
-                    if not lowest <= value < (1 << 31):
-                        return (
-                            f"argument {index} is {value}; the template reads it as a 32-bit "
-                            + ("signed" if lowest else "unsigned")
-                            + " value, which is the source's only "
-                            + ("inside 32 bits" if lowest else "from 0 to 2**31 - 1")
-                            + (". Pass a view with non-negative strides" if value < 0 and not lowest else "")
-                        )
+        # The helper answers True only where the statements, called now with these arguments, would
+        # return None without running any code but the interpreter's own; on anything else it has
+        # observed nothing and they run from their first one.
+        statements = _attention_scalar_statements
+        reason = (
+            None
+            if _ATTENTION_SCALAR_GATE is not None
+            and _ATTENTION_SCALAR_GATE(statements, descriptor, kargs, signatures, scalar_payloads) is True
+            else statements(descriptor, kargs, signatures, scalar_payloads)
+        )
+        if reason is not None:
+            return reason
         for index, argument in enumerate(kargs):
             if type(argument) is int:
                 continue  # a built-in int has no storage; most arguments of a launch are one
@@ -470,7 +481,7 @@ def _select_attention_scalar_gate():
     for entry, name in ((configure, "configure_attention_scalars"), (gate, "attention_scalars_gate")):
         if type(entry) is not BuiltinFunctionType or entry.__self__ is not _binder_native or entry.__name__ != name:
             return None
-    return gate if configure(_attention_unsigned_scalars_reason) else None
+    return gate if configure(_attention_scalar_statements) else None
 
 
 _ATTENTION_SCALAR_GATE = False

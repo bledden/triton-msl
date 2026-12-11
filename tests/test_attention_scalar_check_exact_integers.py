@@ -651,7 +651,7 @@ def test_the_gate_declines_while_the_check_is_traced(gate):
     lines = []
 
     def tracer(frame, event, argument):
-        if frame.f_code is driver._attention_unsigned_scalars_reason.__code__:
+        if frame.f_code is driver._attention_scalar_statements.__code__:
             lines.append(frame.f_lineno)
             return tracer
         return None
@@ -663,6 +663,9 @@ def test_the_gate_declines_while_the_check_is_traced(gate):
     finally:
         sys.settrace(previous)
     assert (answer, hits, misses) == (None, 0, 1) and len(lines) > 60
+    # The statements' code keeps the events it ran under until it next runs without them: one more
+    # check takes the statements, and the one after that the gate.
+    assert driver._attention_unsigned_scalars_reason(*launch()) is None
     assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
 
 
@@ -681,7 +684,7 @@ def test_the_gate_declines_while_the_check_is_monitored(gate):
     import sys
 
     monitoring = sys.monitoring
-    tool, code, lines = monitoring.DEBUGGER_ID, driver._attention_unsigned_scalars_reason.__code__, []
+    tool, code, lines = monitoring.DEBUGGER_ID, driver._attention_scalar_statements.__code__, []
     monitoring.use_tool_id(tool, "attention-scalar-gate-test")
     try:
         monitoring.register_callback(tool, monitoring.events.LINE, lambda code, line: lines.append(line))
@@ -692,6 +695,9 @@ def test_the_gate_declines_while_the_check_is_monitored(gate):
         monitoring.register_callback(tool, monitoring.events.LINE, None)
         monitoring.free_tool_id(tool)
     assert (answer, hits, misses) == (None, 0, 1) and len(lines) > 60
+    # The statements' code keeps the events it ran under until it next runs without them: one more
+    # check takes the statements, and the one after that the gate.
+    assert driver._attention_unsigned_scalars_reason(*launch()) is None
     assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
 
 
@@ -714,3 +720,224 @@ def test_the_gate_declines_a_spec_the_import_statement_would_wait_on(gate, monke
         assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
     assert asked == ["_initializing"]
     assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+# ---- Independent review, 2026-12-11: states the gate has to see ------------------------------------
+
+
+def test_the_gate_declines_a_layout_changed_behind_its_proxy(gate):
+    import gc
+
+    (behind,) = gc.get_referents(sig.EXACT_INTEGER_LAYOUT)
+    original = behind["i32"]
+    for stand_in in (5, (4, True), (8, True)):  # not a layout; an equal layout that is another object; a wrong one
+        behind["i32"] = stand_in
+        try:
+            expected = reference(*launch()) if stand_in != 5 else None
+            answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+        finally:
+            behind["i32"] = original
+        assert (hits, misses) == (0, 1)
+        if stand_in == 5:
+            assert answer == "the scalar domain could not be evaluated (TypeError)"  # what the statements say of it
+        else:
+            assert answer == expected
+    behind["i16"] = (2, True)
+    try:
+        assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 0, 1)
+    finally:
+        del behind["i16"]
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+def test_the_gate_declines_under_global_monitoring(gate):
+    import sys
+
+    monitoring = sys.monitoring
+    tool, lines = monitoring.PROFILER_ID, []
+    code = driver._attention_scalar_statements.__code__
+    monitoring.use_tool_id(tool, "attention-scalar-gate-global")
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, lambda where, line: lines.append(where))
+        monitoring.set_events(tool, monitoring.events.LINE)
+        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
+    finally:
+        monitoring.set_events(tool, 0)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+    assert (answer, hits, misses) == (None, 0, 1) and lines.count(code) > 60
+    # The statements' code keeps the events it ran under until it next runs without them: one more
+    # check takes the statements, and the one after that the gate.
+    assert driver._attention_unsigned_scalars_reason(*launch()) is None
+    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+
+
+class Peeking(Tensorish):
+    """A tensor whose storage read looks at the frame that asked for it."""
+
+    def __init__(self, seen):
+        super().__init__(64)
+        self.seen = seen
+
+    def untyped_storage(self):
+        import sys
+
+        frame = sys._getframe(1)
+        assert frame.f_code is driver._attention_unsigned_scalars_reason.__code__
+        self.seen.append({name: type(value).__name__ for name, value in frame.f_locals.items()})
+        return super().untyped_storage()
+
+
+def test_the_storage_loop_sees_the_same_frame_with_and_without_the_gate(gate, monkeypatch):
+    views = []
+    for selected in (driver._ATTENTION_SCALAR_GATE, None):
+        seen = []
+        descriptor, kargs, signatures, payloads = launch()
+        kargs.append(Peeking(seen))
+        signatures.append("*fp32")
+        payloads.append(None)
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, "_ATTENTION_SCALAR_GATE", selected)
+            answer, hits, misses = _counted(
+                gate, driver._attention_unsigned_scalars_reason, descriptor, kargs, signatures, payloads
+            )
+        assert answer is None and (hits, misses) == ((1, 0) if selected is not None else (0, 0))
+        views.append(seen)
+    assert len(views[0]) == 1 and views[0] == views[1]
+
+
+def test_a_copy_of_the_check_with_other_statements_runs_those_statements(gate):
+    import types
+
+    asked = []
+
+    def statements(descriptor, kargs, signatures, scalar_payloads):
+        asked.append(len(kargs))
+        return "refused by the stand-in"
+
+    copied = types.FunctionType(
+        driver._attention_unsigned_scalars_reason.__code__,
+        {**vars(driver), "_attention_scalar_statements": statements},
+    )
+    assert _counted(gate, copied, *launch()) == ("refused by the stand-in", 0, 1)
+    assert asked == [14]
+
+    counted = []
+
+    def length(value):
+        counted.append(type(value))
+        return len(value)
+
+    relinked = types.FunctionType(driver._attention_scalar_statements.__code__, {**vars(driver), "len": length})
+    copied = types.FunctionType(
+        driver._attention_unsigned_scalars_reason.__code__,
+        {**vars(driver), "_attention_scalar_statements": relinked},
+    )
+    assert _counted(gate, copied, *launch()) == (None, 0, 1)
+    assert counted
+
+
+FRESH = r"""
+import gc, json, sys, types
+import test_attention_scalar_check_exact_integers as t
+from triton_msl.backend import _launch_signature as sig, driver
+asked = []
+case = sys.argv[1]
+if case == "layout with its own get":
+    class Layout(dict):
+        def get(self, key, default=None):
+            asked.append(key)
+            return dict.get(self, key, default)
+    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType(Layout(sig.EXACT_INTEGER_LAYOUT))
+elif case == "layout without u64":
+    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType({"i32": (4, True), "u32": (4, False), "i64": (8, True), "x": (8, False)})
+elif case == "layout with a wide width":
+    sig.EXACT_INTEGER_LAYOUT = types.MappingProxyType({"i32": (2**70, True), "u32": (4, False), "i64": (8, True), "u64": (8, False)})
+elif case == "layout that is not a proxy":
+    class Layout(dict):
+        def get(self, key, default=None):
+            asked.append(key)
+            return dict.get(self, key, default)
+    sig.EXACT_INTEGER_LAYOUT = Layout(sig.EXACT_INTEGER_LAYOUT)
+elif case == "spec type with a descriptor":
+    class Flag:
+        def __get__(self, instance, owner):
+            asked.append("_initializing")
+            return False
+        def __set__(self, instance, value):
+            instance.__dict__["_initializing"] = value
+    type(sig.__spec__)._initializing = Flag()
+elif case in ("ordinary", "import times"):
+    pass
+else:
+    raise SystemExit("unknown case " + case)
+answers = []
+for _ in range(3):
+    arguments = t.launch()
+    expected = t.reference(*arguments)
+    answers.append([driver._attention_unsigned_scalars_reason(*t.launch()), expected])
+native = sig._binder_native
+print(json.dumps({
+    "answers": answers,
+    "asked": asked,
+    "selected": driver._ATTENTION_SCALAR_GATE is not None,
+    "statistics": native.attention_scalar_statistics() if native is not None and hasattr(native, "attention_scalar_statistics") else None,
+}))
+"""
+
+
+def _fresh(case, *options):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join([here, *sys.path])
+    done = subprocess.run(
+        [sys.executable, "-B", *options, "-c", FRESH, case],
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1]), done.stderr
+
+
+def test_a_fresh_process_takes_the_gate(gate):
+    record, _ = _fresh("ordinary")
+    assert record["selected"] and record["statistics"] == {"hits": 3, "misses": 0}
+    assert record["answers"] == [[None, None]] * 3
+
+
+@pytest.mark.parametrize(
+    "case, asked",
+    [
+        ("layout with its own get", ["i32"] * 42),
+        ("layout that is not a proxy", ["i32"] * 42),
+        ("layout without u64", []),
+        ("layout with a wide width", []),
+        ("spec type with a descriptor", None),
+    ],
+)
+def test_a_state_replaced_before_the_first_launch_is_seen_by_the_statements(gate, case, asked):
+    record, _ = _fresh(case)
+    assert all(answer == expected for answer, expected in record["answers"]), record
+    if asked is None:
+        # Once for every check's import statement (and once more where the gate is selected).
+        assert set(record["asked"]) == {"_initializing"} and len(record["asked"]) >= 3
+    else:
+        assert record["asked"] == asked
+    assert record["statistics"]["hits"] == 0
+
+
+def test_the_import_time_report_keeps_its_line_for_every_check(gate):
+    record, errors = _fresh("import times", "-X", "importtime=2")
+    line = "import time: cached    | cached     | triton_msl.backend._launch_signature"
+    assert record["answers"] == [[None, None]] * 3
+    without_gate = [
+        text for text in errors.splitlines() if "triton_msl.backend._launch_signature" in text and "cached" in text
+    ]
+    assert record["statistics"]["hits"] == 0 and len(without_gate) >= 3, (record, without_gate[:3], line)

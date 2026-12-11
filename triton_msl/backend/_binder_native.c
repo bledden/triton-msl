@@ -6,6 +6,7 @@
  * never a guessed prefix of an opaque struct. */
 #define Py_BUILD_CORE
 #include "internal/pycore_instruments.h"
+#include "internal/pycore_interp.h"
 #undef Py_BUILD_CORE
 #include <stdint.h>
 #include <string.h>
@@ -16,9 +17,9 @@ typedef struct {
 typedef struct { PyTypeObject *type; unsigned int version; } TypeProof;
 /* Objects the attention scalar gate holds: the check it stands in for, the names the
  * replaced statements read, and what their import statement reads. */
-enum { A_FN, A_FN_KEY, A_CODE, A_G, A_B, A_IMPORT_KEY, A_IMPORT, A_MODULE_NAME, A_MODULE,
+enum { A_FN, A_LAYOUT, A_CODE, A_G, A_B, A_IMPORT_KEY, A_IMPORT, A_MODULE_NAME, A_MODULE,
        A_SPEC_KEY, A_SPEC, A_SPEC_TYPE, A_INIT_KEY, A_GETATTR_KEY, A_PATH_KEY, A_CODE0, A_CODE1,
-       A_KEYS, A_VALUES=A_KEYS+8, A_PKEYS=A_VALUES+8, A_PROVIDERS=A_PKEYS+5, A_COUNT=A_PROVIDERS+5 };
+       A_KEYS, A_VALUES=A_KEYS+8, A_PKEYS=A_VALUES+8, A_PROVIDERS=A_PKEYS+5, A_LKEYS=A_PROVIDERS+5, A_LVALUES=A_LKEYS+4, A_COUNT=A_LVALUES+4 };
 typedef struct {
     PyObject *globals, *builtins, *bind, *bind_code, *plan_type;
     PyObject *fallback, *fallback_code;
@@ -548,6 +549,20 @@ static int attention_spec_settled(State *s, PyObject **a, PyObject *spec) {
     }
     Py_DECREF(dict); return ok;
 }
+/* A mappingproxy visits its mapping and nothing else: read it without asking the proxy. */
+static int attention_referent(PyObject *object, void *slot) {
+    PyObject **found=slot;
+    if (found[0]) { found[1]=object; return 0; }
+    found[0]=object; return 0;
+}
+static const char *attention_layouts[4]={"i32","u32","i64","u64"};
+/* The dictionary behind EXACT_INTEGER_LAYOUT still holds the four layouts it held. */
+static int attention_layout_holds(State *s, PyObject **a) {
+    PyObject *layout=a[A_LAYOUT];
+    if (!exact_keys(s,layout) || PyDict_GET_SIZE(layout)!=4) return 0;
+    for (int i=0;i<4;i++) if (PyDict_GetItemWithError(layout,a[A_LKEYS+i])!=a[A_LVALUES+i]) return 0;
+    return 1;
+}
 static PyObject *attention_configure(PyObject *module, PyObject *fn) {
     State *s=PyModule_GetState(module);
     /* Without the shared key census every check would walk sys.modules: not worth taking. */
@@ -557,14 +572,15 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
     if (!exact_keys(s,g) || !exact_keys(s,b)) Py_RETURN_FALSE;
     PyObject *builtins=PyImport_AddModule("builtins"); if (!builtins) return NULL;
     a[A_FN]=Py_NewRef(fn); a[A_CODE]=Py_NewRef(PyFunction_GET_CODE(fn)); a[A_G]=Py_NewRef(g); a[A_B]=Py_NewRef(b);
-    a[A_FN_KEY]=PyUnicode_FromString("_attention_unsigned_scalars_reason");
     a[A_IMPORT_KEY]=PyUnicode_FromString("__import__");
     a[A_MODULE_NAME]=PyUnicode_FromString("triton_msl.backend._launch_signature");
     a[A_SPEC_KEY]=PyUnicode_FromString("__spec__"); a[A_INIT_KEY]=PyUnicode_FromString("_initializing");
     a[A_GETATTR_KEY]=PyUnicode_FromString("__getattr__"); a[A_PATH_KEY]=PyUnicode_FromString("__path__");
-    if (!a[A_FN_KEY] || !a[A_IMPORT_KEY] || !a[A_MODULE_NAME] || !a[A_SPEC_KEY] || !a[A_INIT_KEY] ||
+    if (!a[A_IMPORT_KEY] || !a[A_MODULE_NAME] || !a[A_SPEC_KEY] || !a[A_INIT_KEY] ||
         !a[A_GETATTR_KEY] || !a[A_PATH_KEY]) goto done;
-    if (PyDict_GetItemWithError(g,a[A_FN_KEY])!=fn) goto done;
+    /* -X importtime=2 reports every cached import: the statement would print, so never stand in. */
+    int import_time=1;
+    if (PyConfig_GetInt("import_time",&import_time)<0 || import_time) goto done;
     PyObject *types[8]={ (PyObject *)&PyType_Type,(PyObject *)&PyTuple_Type,(PyObject *)&PyList_Type,NULL,
         (PyObject *)&PyLong_Type,(PyObject *)&PyUnicode_Type,(PyObject *)&PyBytes_Type,NULL };
     for (int i=0;i<8;i++) {
@@ -598,6 +614,16 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
     a[A_MODULE]=Py_NewRef(owner);
     PyObject *spec=PyDict_GetItemWithError(entries,a[A_SPEC_KEY]);
     if (!spec || !PyUnstable_Type_AssignVersionTag(Py_TYPE(spec))) goto done;
+    /* No class of the spec may answer for _initializing: the instance's own entry is what is read. */
+    PyObject *mro=Py_TYPE(spec)->tp_mro;
+    if (!mro || !PyTuple_CheckExact(mro)) goto done;
+    for (Py_ssize_t i=0;i<PyTuple_GET_SIZE(mro);i++) {
+        PyObject *base=PyTuple_GET_ITEM(mro,i);
+        if (!PyType_Check(base)) goto done;
+        PyObject *dict=PyType_GetDict((PyTypeObject *)base);
+        int plain = dict && exact_keys(s,dict) && !PyDict_GetItemWithError(dict,a[A_INIT_KEY]);
+        Py_XDECREF(dict); if (!plain) goto done;
+    }
     a[A_SPEC]=Py_NewRef(spec); a[A_SPEC_TYPE]=Py_NewRef((PyObject *)Py_TYPE(spec));
     version=Py_TYPE(spec)->tp_version_tag;
     for (int i=0;i<5;i++) {
@@ -612,16 +638,22 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
         Py_TYPE(a[A_PROVIDERS+4])!=&PyDictProxy_Type) goto done;
     a[A_CODE0]=Py_NewRef(PyFunction_GET_CODE(a[A_PROVIDERS]));
     a[A_CODE1]=Py_NewRef(PyFunction_GET_CODE(a[A_PROVIDERS+2]));
-    /* The layout the short way reads, compared once here with the one this file encodes. */
-    static const char *layouts[4]={"i32","u32","i64","u64"};
-    if (PyMapping_Size(a[A_PROVIDERS+4])!=4) goto done;
+    /* The layout the short way reads: an exact dictionary behind the proxy, holding exactly the
+       four layouts this file encodes. Read through the proxy's traversal, never by asking it. */
+    PyObject *found[2]={NULL,NULL};
+    PyDictProxy_Type.tp_traverse(a[A_PROVIDERS+4],attention_referent,found);
+    if (!found[0] || found[1] || !PyDict_CheckExact(found[0]) || !exact_keys(s,found[0]) ||
+        PyDict_GET_SIZE(found[0])!=4) goto done;
+    a[A_LAYOUT]=Py_NewRef(found[0]);
     for (int i=0;i<4;i++) {
-        PyObject *entry=PyMapping_GetItemString(a[A_PROVIDERS+4],layouts[i]);
-        int same = entry && PyTuple_CheckExact(entry) && PyTuple_GET_SIZE(entry)==2 &&
-            PyLong_CheckExact(PyTuple_GET_ITEM(entry,0)) &&
-            PyLong_AsLong(PyTuple_GET_ITEM(entry,0))==(i<2?4:8) &&
-            PyTuple_GET_ITEM(entry,1)==((i&1)?Py_False:Py_True);
-        Py_XDECREF(entry); if (!same) goto done;
+        a[A_LKEYS+i]=PyUnicode_FromString(attention_layouts[i]); if (!a[A_LKEYS+i]) goto done;
+        PyObject *entry=PyDict_GetItemWithError(a[A_LAYOUT],a[A_LKEYS+i]);
+        if (!entry || !PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry)!=2) goto done;
+        PyObject *width=PyTuple_GET_ITEM(entry,0);
+        int overflow=0;
+        if (!PyLong_CheckExact(width) || PyLong_AsLongAndOverflow(width,&overflow)!=(i<2?4:8) || overflow ||
+            PyTuple_GET_ITEM(entry,1)!=((i&1)?Py_False:Py_True)) goto done;
+        a[A_LVALUES+i]=Py_NewRef(entry);
     }
     s->att_spec_version=version;
     memcpy(s->att,a,sizeof(a)); memset(a,0,sizeof(a));
@@ -631,13 +663,15 @@ static PyObject *attention_configure(PyObject *module, PyObject *fn) {
     s->att_ready=admitted=1;
 done:
     for (int i=0;i<A_COUNT;i++) Py_XDECREF(a[i]);
-    if (PyErr_Occurred()) return NULL;
+    /* A configuration that cannot be read is declined, never raised into the check. */
+    if (PyErr_Occurred()) { PyErr_Clear(); admitted=0; }
     return PyBool_FromLong(admitted);
 }
 static int attention_holds(State *s) {
     PyObject **a=s->att;
     if (!exact_keys(s,a[A_G]) || !exact_keys(s,a[A_B]) ||
-        PyFunction_GET_CODE(a[A_FN])!=a[A_CODE] || PyDict_GetItemWithError(a[A_G],a[A_FN_KEY])!=a[A_FN]) return 0;
+        PyFunction_GET_CODE(a[A_FN])!=a[A_CODE] || PyFunction_GET_GLOBALS(a[A_FN])!=a[A_G] ||
+        ((PyFunctionObject *)a[A_FN])->func_builtins!=a[A_B]) return 0;
     for (int i=0;i<8;i++) if (attention_named(a,i)!=a[A_VALUES+i]) return 0;
     /* What ``from triton_msl.backend._launch_signature import ...`` reads, in a state where
        reading it runs nothing: the built-in importer, the module itself in sys.modules with a
@@ -651,15 +685,22 @@ static int attention_holds(State *s) {
         PyDict_GetItemWithError(entries,a[A_SPEC_KEY])!=a[A_SPEC] ||
         !attention_spec_settled(s,a,a[A_SPEC])) return 0;
     for (int i=0;i<5;i++) if (PyDict_GetItemWithError(entries,a[A_PKEYS+i])!=a[A_PROVIDERS+i]) return 0;
+    if (!attention_layout_holds(s,a)) return 0;
     return PyFunction_GET_CODE(a[A_PROVIDERS])==a[A_CODE0] && PyFunction_GET_CODE(a[A_PROVIDERS+2])==a[A_CODE1];
 }
 static int attention_admit(State *s, PyObject *const *args) {
-    if (!s->att_ready) return 0;
+    /* The caller names the function it would call: only the configured statements are answered for. */
+    if (!s->att_ready || args[0]!=s->att[A_FN]) return 0;
+    args++;
     PyThreadState *thread=PyThreadState_Get();
     if (thread->c_tracefunc || thread->c_profilefunc) return 0;
+    /* The statements are not running yet, so their code may not carry the interpreter's
+       current events: read those, then the code's own. */
+    for (int i=0;i<_PY_MONITORING_UNGROUPED_EVENTS;i++)
+        if (thread->interp->monitors.tools[i]) return 0;
     _PyCoMonitoringData *monitor=((PyCodeObject *)s->att[A_CODE])->_co_monitoring;
     if (monitor) for (int i=0;i<_PY_MONITORING_LOCAL_EVENTS;i++)
-        if (monitor->active_monitors.tools[i]) return 0;
+        if (monitor->local_monitors.tools[i] || monitor->active_monitors.tools[i]) return 0;
     for (int i=0;i<4;i++) if (!PyList_CheckExact(args[i]) && !PyTuple_CheckExact(args[i])) return 0;
     PyObject *descriptor=args[0], *values=args[1], *declarations=args[2], *payloads=args[3];
     if (PySequence_Fast_GET_SIZE(descriptor)!=4) return 0;
@@ -713,7 +754,7 @@ static int attention_admit(State *s, PyObject *const *args) {
     return attention_holds(s);
 }
 static PyObject *attention_gate(PyObject *module, PyObject *const *args, Py_ssize_t nargs) {
-    if (nargs!=4) {PyErr_SetString(PyExc_TypeError,"attention_scalars_gate requires descriptor, arguments, declarations and payloads");return NULL;}
+    if (nargs!=5) {PyErr_SetString(PyExc_TypeError,"attention_scalars_gate requires the statements, descriptor, arguments, declarations and payloads");return NULL;}
     State *s=PyModule_GetState(module);
     if (attention_admit(s,args)) {s->att_hits++;Py_RETURN_TRUE;}
     s->att_misses++;Py_RETURN_NONE;
