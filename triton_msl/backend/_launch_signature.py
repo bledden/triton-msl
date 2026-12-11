@@ -81,6 +81,15 @@ def scalar_bytes(value, declared_type):
     _refuse(f"unsupported or missing scalar declaration {ty!r}; no width is inferred from the Python value")
 
 
+# What a launch check may read directly instead of packing again: for a built-in ``int`` under one
+# of these built-in ``str`` declarations, the unreplaced ``scalar_bytes`` returns exactly the
+# little-endian bytes of that width (or refuses a value outside it). A check that takes the short
+# way first confirms that ``scalar_bytes`` and ``_canonical_type`` are still these two objects.
+_standard_scalar_bytes = scalar_bytes
+_standard_canonical_type = _canonical_type
+EXACT_INTEGER_LAYOUT = MappingProxyType({"i32": (4, True), "u32": (4, False), "i64": (8, True), "u64": (8, False)})
+
+
 def bind_arguments(args, names, signature, *, _plan=None):
     """Exact tuple shape and constexpr-free TTGIR positions, before hooks.
 

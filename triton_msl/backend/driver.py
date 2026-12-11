@@ -366,11 +366,35 @@ def _attention_unsigned_scalars_reason(descriptor, kargs, signatures, scalar_pay
             )
         ):
             return "the scalar-domain descriptor is missing or malformed"
+        from triton_msl.backend import _launch_signature
         from triton_msl.backend._launch_signature import scalar_bytes
 
+        # Read on every check: a replaced packer or canonicaliser is asked about every argument.
+        exact = (
+            _launch_signature.EXACT_INTEGER_LAYOUT
+            if scalar_bytes is _launch_signature._standard_scalar_bytes
+            and _launch_signature._canonical_type is _launch_signature._standard_canonical_type
+            else None
+        )
         for lowest, group in ((0, descriptor[1]), (-(1 << 31), descriptor[2])):
             for index in group:
                 declared = signatures[index]
+                if exact is not None and type(declared) is str:
+                    layout = exact.get(declared)
+                    if layout is not None:
+                        # A built-in int packs to the payload exactly when the payload has the
+                        # declared width and decodes to that int, so the bytes need not be built
+                        # again to compare them. Anything else takes the statements below.
+                        value = kargs[index]
+                        captured = scalar_payloads[index]
+                        if (
+                            type(value) is int
+                            and type(captured) is bytes
+                            and len(captured) == layout[0]
+                            and lowest <= value < 2147483648
+                            and int.from_bytes(captured, "little", signed=layout[1]) == value
+                        ):
+                            continue
                 if declared not in ("i32", "u32", "i64", "u64"):
                     return f"argument {index} is not an integer argument"
                 captured = scalar_payloads[index]
