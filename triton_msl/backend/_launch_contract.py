@@ -145,7 +145,78 @@ def validate_launch_products(metadata):
         _refuse("missing, altered or incompatible producer record")
     # The serialized copy cannot alias a mutable list/dict in restored metadata.
     abi = json.loads(record).get("argument_abi")
-    return _canonical([values[name] for name in FIELDS]), (_canonical(abi) if abi is not None else None)
+    packed = [values[name] for name in FIELDS]
+    packed[_STATIC_PLAN_FIELD] = _static_plan_slot(packed[_STATIC_PLAN_FIELD])
+    return _canonical(packed), (_canonical(abi) if abi is not None else None)
+
+
+# A matmul storage plan is the same few dozen nested values on every launch of a kernel:
+# which arguments hold the extents and strides, and the block arithmetic. Nothing in it is
+# read from the launch. Carried as nested lists it is walked node by node on every call to
+# prove it unchanged and copied so that no hook holds what the launcher reads. Carried as
+# one string, its canonical encoding, the same proof is one comparison of immutable text,
+# and the launcher reads the plan from tuples built once from that text. The live values
+# the plan names (scalars, tensors, the grid) are read from the launch as before.
+_STATIC_PLAN_FIELD = FIELDS.index("batched_dot_bounds")
+_STATIC_PLAN_TAGS = ("matmul_full_k_storage_v1", "matmul_grid_storage_v1", "matmul_grid_storage_v2")
+_STATIC_PLAN_PREFIX = "static-plan-v1:"
+
+
+def _plain_plan(value, depth=0):
+    kind = type(value)
+    if kind in (list, tuple):
+        return depth < 16 and all(_plain_plan(child, depth + 1) for child in value)
+    return value is None or kind in (str, int, bool)
+
+
+def _static_plan_slot(plan):
+    """The packed form of a producer's storage plan: text for the plans named above."""
+    if (
+        type(plan) in (list, tuple)
+        and plan
+        and type(plan[0]) is str
+        and plan[0] in _STATIC_PLAN_TAGS
+        and _plain_plan(plan)
+    ):
+        return _STATIC_PLAN_PREFIX + _canonical(plan)
+    return plan
+
+
+def _freeze_plan(value):
+    return tuple(_freeze_plan(child) for child in value) if type(value) is list else value
+
+
+@lru_cache(maxsize=256)
+def _static_plan(wire):
+    body = wire[len(_STATIC_PLAN_PREFIX) :]
+    try:
+        decoded = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        _refuse("unreadable static storage plan")
+    if (
+        type(decoded) is not list
+        or not decoded
+        or type(decoded[0]) is not str
+        or decoded[0] not in _STATIC_PLAN_TAGS
+        or not _plain_plan(decoded)
+        or _canonical(decoded) != body
+    ):
+        _refuse("static storage plan is not its canonical encoding")
+    return _freeze_plan(decoded)
+
+
+def restore_static_plan(snapshot):
+    """A validated snapshot with a text storage plan replaced by its tuples.
+
+    ``snapshot`` is what validate_packed_launch returned on this launch, so the text is
+    the expected encoding's own. The tuples are immutable and shared between launches.
+    """
+    wire = snapshot[_STATIC_PLAN_FIELD]
+    if type(wire) is not str:
+        return snapshot
+    if not wire.startswith(_STATIC_PLAN_PREFIX):
+        _refuse("unrecognized storage plan text")
+    return snapshot[:_STATIC_PLAN_FIELD] + (_static_plan(wire),) + snapshot[_STATIC_PLAN_FIELD + 1 :]
 
 
 def validate_packed_launch(packed, expected):

@@ -1395,9 +1395,11 @@ class MetalLauncher:
         _host_extent.clear_launch()
         self.storage_verdict = None  # of this launch; set where the access-plan proof judges it
         validate_execution_contract(getattr(self, "_execution_contract", None))
-        from triton_msl.backend._launch_contract import validate_packed_launch
+        from triton_msl.backend._launch_contract import restore_static_plan, validate_packed_launch
 
-        kernel_metadata = validate_packed_launch(kernel_metadata, getattr(self, "_packed_contract", None))
+        kernel_metadata = restore_static_plan(
+            validate_packed_launch(kernel_metadata, getattr(self, "_packed_contract", None))
+        )
         from triton_msl.backend._launch_signature import bind_arguments, bind_arguments_with_plan
 
         binding_plan = getattr(self, "_binding_plan", None)
