@@ -137,7 +137,21 @@ def test_dense_nan_q_row_is_row_local(cold_gpu_caches, maker_spy, route, d, forc
 
 
 @requires_mps
-def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy):
+@pytest.mark.parametrize("direct", [True, False], ids=["direct-inputs", "concatenated"])
+def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy, monkeypatch, direct):
+    # The lowerer builds both shaders for this shape: the one over concatenated
+    # Q and K and the one that reads the four inputs where they are.  The
+    # dispatcher's switch picks which one runs; a NaN row stays local in both.
+    monkeypatch.setattr(fa_dispatch, "_MLA_DIRECT_INPUTS", direct)
+    chosen = []
+    real_direct = fa_dispatch._mla_direct_inputs
+
+    def direct_spy(*args, **kwargs):
+        text = real_direct(*args, **kwargs)
+        chosen.append(text is not None)
+        return text
+
+    monkeypatch.setattr(fa_dispatch, "_mla_direct_inputs", direct_spy)
     torch.manual_seed(11502)
     mk = lambda width: torch.randn(MLA_Z, MLA_H, MLA_N, width, device="mps", dtype=torch.float16)
     qn, qr, kn, kr, v = mk(DN), mk(DR), mk(DN), mk(DR), mk(DV)
@@ -173,12 +187,13 @@ def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy):
     )
     torch.mps.synchronize()
     assert fa_spy == [True]
-    assert maker_spy == ["simd"]
+    assert maker_spy == ["simd", "simd"]
+    assert chosen == [direct]
 
     scale = 1.0 / math.sqrt(DN + DR)
     scores = (qn.float() @ kn.float().transpose(-2, -1) + qr.float() @ kr.float().transpose(-2, -1)) * scale
     ref = torch.softmax(scores, dim=-1) @ v.float()
-    _assert_only_first_row_nan(out, ref, "MLA simd")
+    _assert_only_first_row_nan(out, ref, f"MLA simd direct={direct}")
 
 
 @requires_mps
