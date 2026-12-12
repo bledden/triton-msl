@@ -1978,6 +1978,10 @@ _FA_RESCALE_FRAGMENTS_TOGETHER = True
 # A route that asks for it multiplies each accumulator fragment by its rows' alphas in
 # registers (see ``register_rescale`` on the maker). False restores the scratch round trip.
 _FA_RESCALE_IN_REGISTERS = True
+# The MLA route also emits its kernel with the four source Q/K tensors bound directly (see
+# ``split_qk`` on the maker), for launches that can skip the two concatenations. False emits
+# the concatenating kernel alone, the descriptor published before.
+_MLA_DIRECT_INPUTS = True
 
 
 def _fa_unroll_output_tiles(text, tiles):
@@ -2038,6 +2042,7 @@ def make_flash_attention_kernel_simdgroup(
     sentinel_kv_block=None,
     source_block_ends=None,
     register_rescale=False,
+    split_qk=None,
     post_scale=None,
 ):
     """simdgroup_matrix FlashAttention-2 (fp32/fp16, causal/non-causal, head_dim=128).
@@ -2312,8 +2317,30 @@ def make_flash_attention_kernel_simdgroup(
         for i, nm in enumerate(_LOGICAL):
             arg_decls.append(f"    constant uint& arg_{nm} [[buffer({4 + i})]]")
         bindings = {nm: f"arg_{nm}" for nm in _LOGICAL}
+        if split_qk is not None:
+            # The direct-input ABI: Q and K each arrive as two tensors, the first split_qk
+            # columns in Q / K and the rest in QR / KR, every one with a unit inner stride.
+            # The two inner-stride slots carry the second pointers and six outer strides
+            # follow the dimensions. The launcher binds this text only to this layout.
+            for nm, ptr in (("q_sk", "QR"), ("k_sk", "KR")):
+                at = arg_decls.index(f"    constant uint& arg_{nm} [[buffer({4 + _LOGICAL.index(nm)})]]")
+                arg_decls[at] = f"    device const {elem}* {ptr} [[buffer({4 + _LOGICAL.index(nm)})]]"
+                bindings[nm] = "1u"
+            for i, nm in enumerate(("qr_sz", "qr_sh", "qr_sm", "kr_sz", "kr_sh", "kr_sn")):
+                arg_decls.append(f"    constant uint& {nm} [[buffer({4 + len(_LOGICAL) + i})]]")
+    elif split_qk is not None:
+        raise ValueError("simd FA: split_qk has its own argument layout and takes no routed arg_decls")
+    if split_qk is not None:
+        if type(split_qk) is not int or not 0 < split_qk < D or split_qk % 8 or split_qk % Dc_tail:
+            raise ValueError(
+                f"simd FA: split_qk={split_qk!r} must be a positive multiple of the 8-column fragment "
+                f"and of the tail chunk, below head_dim={D}"
+            )
+        if bias or mask or lse or runtime_scale or grid_3d or _expanded:
+            raise ValueError("simd FA: split_qk is not available with the biased, 3-D or fused-fragment modes")
     sig = ",\n".join(arg_decls)
     bind_lines = "\n".join(f"    const uint {nm} = {bindings[nm]};" for nm in _LOGICAL)
+    _split_base = "" if split_qk is None else "\n    uint qr_base=z*qr_sz+h*qr_sh, kr_base=z*kr_sz+h*kr_sh;"
 
     # ---- biased/3-D helper strings (interpolated as VALUES -> single braces) ----
     _scale_value = bindings["scale"] if runtime_scale else f"{SCALE!r}f"
@@ -2382,6 +2409,8 @@ def make_flash_attention_kernel_simdgroup(
     # round_q "float": the source's float32 product q * scale, staged as it is, so a product
     # that overflows, or a scale that is not finite, reaches the dot as it does in the source.
     _q_raw = "Q[q_base + qr*q_sm + (i%D)*q_sk]"
+    if split_qk is not None:
+        _q_raw = f"((i%D)<{split_qk}u ? Q[q_base+qr*q_sm+(i%D)] : QR[qr_base+qr*qr_sm+(i%D-{split_qk}u)])"
     # (elem == round_q on the half maker: one conversion rounds and stages)
     _q_stage = (
         (f"(float({_q_raw}) * scale)" if _float_q else _q_raw)
@@ -2691,6 +2720,14 @@ def make_flash_attention_kernel_simdgroup(
             score_cell = "float s = " + g + " ? (tg_S[pr*BN+cj]*" + _s_scale + ") : " + _NI + ";"
         if mode == "full":
             kload = "            simdgroup_load(kf, K + k_base + (kv_start + sgitg*8u)*k_sn + kc*k_sk, k_sn, 0, true);"
+            if split_qk is not None:
+                # kc advances by whole 8-column fragments and split_qk is one of them, so a
+                # fragment lies wholly in one tensor.
+                kload = (
+                    f"            if (kc<{split_qk}u) {kload.lstrip()}\n"
+                    "            else simdgroup_load(kf, KR + kr_base + (kv_start + sgitg*8u)*kr_sn"
+                    f" + (kc-{split_qk}u), kr_sn, 0, true);"
+                )
         else:
             kload = (
                 "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2698,8 +2735,13 @@ def make_flash_attention_kernel_simdgroup(
                 "                uint rr = e / %(Dct)du, cc = e %% %(Dct)du; uint kvr = kv_start + rr;\n"
                 "                tgKV[rr*%(Dct)du + cc] = "
                 + _k_tail
-                + " ? K[k_base + kvr*k_sn + (kc+cc)*k_sk] : %(elem)s(0);\n"
-                "            }\n"
+                + (
+                    " ? K[k_base + kvr*k_sn + (kc+cc)*k_sk] : %(elem)s(0);\n"
+                    if split_qk is None
+                    else f" ? (kc<{split_qk}u ? K[k_base+kvr*k_sn+kc+cc] : KR[kr_base+kvr*kr_sn+(kc-{split_qk}u)+cc])"
+                    " : %(elem)s(0);\n"
+                )
+                + "            }\n"
                 "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
                 "            simdgroup_load(kf, tgKV + (sgitg*8u)*%(Dct)du, %(Dct)du, 0, true);\n"
                 "            threadgroup_barrier(mem_flags::mem_threadgroup);"
@@ -2964,7 +3006,7 @@ kernel void {kernel_name}(
     {scale_decl}
 {bind_lines}
     {grid_decode}
-    uint q_start = q_block * BM;{_source_stop_decl}
+    uint q_start = q_block * BM;{_source_stop_decl}{_split_base}
     uint q_base = z*q_sz+h*q_sh, k_base = z*k_sz+h*k_sh, v_base = z*v_sz+h*v_sh, o_base = z*o_sz+h*o_sh;
 {biased_base_lines}
 

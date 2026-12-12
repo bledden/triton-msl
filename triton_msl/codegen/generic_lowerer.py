@@ -14571,10 +14571,7 @@ class GenericLowerer(
         # DEFAULT ABI (Q,K,V,Out + strides) — the dispatch supplies the concatenated
         # contiguous Q/K, so no @jit arg_decls/bindings. scale = 1/sqrt(qk_head_dim) as
         # detected (the user's per-part pre-scale is bypassed; the kernel scales Q).
-        msl = make_flash_attention_kernel_simdgroup(
-            info["head_dim"],
-            32,
-            64,
+        _maker = dict(
             causal=info["causal"],
             out_dtype=info["out_dtype"],
             kernel_name=name,
@@ -14590,6 +14587,34 @@ class GenericLowerer(
             register_rescale=self._fa_register_rescale(info),
             **(_q_plan or {"scale": info["scale"]}),
         )
+        msl = make_flash_attention_kernel_simdgroup(info["head_dim"], 32, 64, **_maker)
+        # The same kernel reading the four source Q/K tensors where they are, for a launch
+        # that can skip the two concatenations. Emitted only for the layout measured on a
+        # device (float16, 128 + 64 key columns, 128 value columns) and only when the proved
+        # inner stride of all four tensors is the folded constant 1. The launcher still
+        # decides per launch, and keeps the concatenating kernel above for every other case.
+        from triton_msl.codegen import _msl_templates
+
+        _direct = None
+        if (
+            _msl_templates._MLA_DIRECT_INPUTS
+            and _mla_type == "f16"
+            and (int(info["nope_dim"]), int(info["rope_dim"]), int(info["v_head_dim"])) == (128, 64, 128)
+            and all(
+                tuple(info[group][key])[3:] == ("c1",)
+                for group, key in (
+                    ("strides", "q"),
+                    ("mla_strides", "q_rope"),
+                    ("strides", "k"),
+                    ("mla_strides", "k_rope"),
+                )
+            )
+        ):
+            _direct = (
+                "mla_direct_inputs_v1",
+                make_flash_attention_kernel_simdgroup(info["head_dim"], 32, 64, split_qk=128, **_maker),
+                128,
+            )
         self.effective_block_size = 256
         self._used_pid_axes = {0, 1}
         # ('mla', msl, kernel_name, tg_size, q_nope, q_rope, k_nope, k_rope, v, out, Z, H, N)
@@ -14626,6 +14651,7 @@ class GenericLowerer(
                 self.graph.args[i].elem_type
                 for i in (info["q"], info["q_rope"], info["k"], info["k_rope"], info["v"], info["out"])
             ),
+            _direct,  # [17] the direct-input kernel and its key split, or None
         )
         # The dispatcher reads these as host integers and rebuilds each role's view.
         self._attention_unsigned_scalars(

@@ -92,6 +92,94 @@ def _mla_builtin_strides(kargs, refs):
     return None
 
 
+# A launch may bind the four source Q/K tensors directly (see ``_mla_direct_inputs``). False
+# keeps every launch on the concatenating kernel; tests and paired timings flip it.
+_MLA_DIRECT_INPUTS = True
+_MLA_UINT_LIMIT = 1 << 32
+
+
+def _mla_direct_inputs(rt, torch, descriptor, dims, Z_H_N, views):
+    """The direct-input kernel text for this launch, or None to concatenate as before.
+
+    The direct kernel reads Q-nope, Q-rope, K-nope and K-rope where they are, so it stands
+    in for the concatenating kernel only when nothing but the two copies differs:
+
+    * no builtin this module resolves strides with has been replaced;
+    * the sealed descriptor names this kernel, for this key split, and the runtime has not
+      marked its text unsupported;
+    * each of the four views has the unit inner stride the kernel text assumes, outer
+      strides that fit the kernel's 32-bit address arithmetic, and a reach that does too;
+    * the four tensors are plain ``torch.Tensor`` objects and neither ``torch.cat``,
+      ``Tensor.contiguous`` nor an active torch function or dispatch mode could observe the
+      concatenation this launch would otherwise make.
+
+    The launcher has already refused an output that is not apart from every other argument,
+    so reading the inputs in place sees the values the concatenation would have copied.
+    Anything unexpected here answers None: the concatenating kernel is always correct.
+    """
+    try:
+        # Only identity tests and captured builtins below: a replaced ``len`` or ``int`` in
+        # this module would see a call the concatenating path never made.
+        if not (
+            _MLA_DIRECT_INPUTS is True
+            and _MLA_RESOLVER_BUILTINS
+            and int is _MLA_INT
+            and bool is _MLA_BOOL
+            and tuple is _MLA_TUPLE
+            and list is _MLA_LIST
+            and isinstance is _MLA_ISINSTANCE
+            and hasattr is _MLA_HASATTR
+            and len is _MLA_LEN
+        ):
+            return None
+        kind = _MLA_TYPE(descriptor)
+        if (kind is not _MLA_TUPLE and kind is not _MLA_LIST) or _MLA_LEN(descriptor) != 18:
+            return None
+        direct = descriptor[17]
+        kind = _MLA_TYPE(direct)
+        if (kind is not _MLA_TUPLE and kind is not _MLA_LIST) or _MLA_LEN(direct) != 3:
+            return None
+        tag, text, split = direct
+        if (
+            _MLA_TYPE(tag) is not _MLA_STR
+            or tag != "mla_direct_inputs_v1"
+            or _MLA_TYPE(text) is not _MLA_STR
+            or not text
+            or _MLA_TYPE(split) is not _MLA_INT
+            or split != 128
+            or dims[0] != 128
+            or dims[1] != 64
+            or dims[2] != 128
+        ):
+            return None
+        if (
+            torch.cat is not torch._C._VariableFunctions.cat
+            or torch.Tensor.contiguous is not torch._C.TensorBase.contiguous
+            or torch._C._len_torch_function_stack() != 0
+            or torch._C._len_torch_dispatch_stack() != 0
+        ):
+            return None
+        for role in ("q", "q_rope", "k", "k_rope"):
+            _view, strides, tensor = views[role]
+            if _MLA_TYPE(tensor) is not torch.Tensor or tensor.dtype != torch.float16:
+                return None
+            if _MLA_LEN(strides) != 4 or strides[3] != 1:
+                return None
+            reach = 1
+            for extent, stride in ((Z_H_N[0], strides[0]), (Z_H_N[1], strides[1]), (Z_H_N[2], strides[2])):
+                if _MLA_TYPE(stride) is not _MLA_INT or not 0 <= stride < _MLA_UINT_LIMIT:
+                    return None
+                reach += (extent - 1) * stride
+            if reach + dims[0] > _MLA_UINT_LIMIT:
+                return None
+        # Last, so that a launch which concatenates has asked the runtime nothing new.
+        if rt.is_unsupported(text):
+            return None
+        return text
+    except Exception:
+        return None
+
+
 def _launch_grid_ok(grid, expected):
     """Packet 105 B: a replacement template computes the FULL output from its descriptor;
     it may stand in for the compiled kernel only when the caller launched EXACTLY the
@@ -202,13 +290,37 @@ def _dispatch_mla(
             if reach > cap:
                 return False
             views[role] = (torch.as_strided(t, shape, st), st, t)
-        # exactly DN + DR values per logical row, from the source views
-        q = torch.cat([views["q"][0], views["q_rope"][0]], dim=-1).contiguous()
-        k = torch.cat([views["k"][0], views["k_rope"][0]], dim=-1).contiguous()
         v_t, v_st = views["v"][2], views["v"][1]
         o_t, o_st = views["out"][2], views["out"][1]
-        buffers = [q, k, v_t, o_t] + list(q.stride()) + list(k.stride()) + list(v_st) + list(o_st) + [Z, H, N]
-        lib = rt.get_library(msl)
+        lib = None
+        direct_msl = _mla_direct_inputs(rt, torch, descriptor, (DN, DR, DV), (Z, H, N), views)
+        if direct_msl is not None:
+            # Nothing has been submitted yet: a direct kernel that will not build is set
+            # aside and this launch concatenates, as every later one will.
+            try:
+                lib = rt.get_library(direct_msl)
+            except Exception:
+                lib = None
+                try:
+                    rt.mark_unsupported(direct_msl)
+                except Exception:
+                    pass
+        if lib is not None:
+            (_, q_st, q_t), (_, qr_st, qr_t) = views["q"], views["q_rope"]
+            (_, k_st, k_t), (_, kr_st, kr_t) = views["k"], views["k_rope"]
+            buffers = (
+                [q_t, k_t, v_t, o_t]
+                + [*q_st[:3], qr_t, *k_st[:3], kr_t]
+                + list(v_st)
+                + list(o_st)
+                + [Z, H, N, *qr_st[:3], *kr_st[:3]]
+            )
+        else:
+            # exactly DN + DR values per logical row, from the source views
+            q = torch.cat([views["q"][0], views["q_rope"][0]], dim=-1).contiguous()
+            k = torch.cat([views["k"][0], views["k_rope"][0]], dim=-1).contiguous()
+            buffers = [q, k, v_t, o_t] + list(q.stride()) + list(k.stride()) + list(v_st) + list(o_st) + [Z, H, N]
+            lib = rt.get_library(msl)
         _submission.begin()
         rt.dispatch(lib, name, buffers, threads=(n_qb * tg, Z * H, 1), group_size=(tg, 1, 1))
         if launch_exit_hook:

@@ -219,6 +219,12 @@ def exercise(scope, mode="normal", profile=False):
         refs["q"][1] = 99
     if mode == "short_refs":
         refs["q"] = refs["q"][:3]
+    if mode == "direct_entry_none":
+        desc.append(None)
+    if mode == "direct_entry_unusable":
+        # A well-formed direct entry, and tensors that are not torch tensors: this launch
+        # concatenates, and nothing may show that the direct kernel was considered.
+        desc.append(["mla_direct_inputs_v1", "synthetic direct shader", 128])
     if mode == "tuple_args":
         args = tuple(args)
     if mode == "tuple_refs":
@@ -306,6 +312,8 @@ def exercise(scope, mode="normal", profile=False):
         "runtime_bool_binding",
         "args_metaclass",
         "refs_metaclass",
+        "direct_entry_none",
+        "direct_entry_unusable",
     ],
 )
 def test_parent_callback_and_buffer_equivalence(mode):
