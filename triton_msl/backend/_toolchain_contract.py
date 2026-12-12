@@ -273,9 +273,10 @@ def _stat_signature(root, *, ignore_bytecode=False, exclude_root_names=(), allow
     root = Path(root).resolve(strict=True)
     digest = hashlib.sha256()
     records = 0
+    encode = json.JSONEncoder(separators=(",", ":")).encode
 
     def feed(*fields):
-        digest.update(json.dumps(fields, separators=(",", ":")).encode() + b"\n")
+        digest.update(encode(fields).encode() + b"\n")
 
     def visit(path, rel, ancestors):
         nonlocal records
@@ -284,7 +285,10 @@ def _stat_signature(root, *, ignore_bytecode=False, exclude_root_names=(), allow
             feed(rel, "symlink", os.readlink(path), *_signature_fields(link))
             if devices is not None:
                 devices.setdefault(link.st_dev, path.parent)  # the link itself lives there
-        before = path.stat()
+            before = path.stat()
+        else:
+            # lstat has already returned the complete status of this entry.
+            before = link
         if devices is not None:
             devices.setdefault(before.st_dev, path)
         inode = before.st_dev, before.st_ino
@@ -296,12 +300,13 @@ def _stat_signature(root, *, ignore_bytecode=False, exclude_root_names=(), allow
             # Membership changes move the directory's own times too, but the
             # sorted children below are what the inventory actually visits.
             feed(rel, "directory", *_signature_fields(before))
+            descendants = ancestors | {inode: rel}
             for child in sorted(path.iterdir(), key=lambda p: p.name):
                 if not rel and child.name in exclude_root_names:
                     continue
                 if ignore_bytecode and (child.name == "__pycache__" or child.suffix in (".pyc", ".pyo")):
                     continue
-                visit(child, f"{rel}/{child.name}" if rel else child.name, ancestors | {inode: rel})
+                visit(child, f"{rel}/{child.name}" if rel else child.name, descendants)
         elif stat.S_ISREG(before.st_mode):
             feed(rel, "file", *_signature_fields(before))
             records += 1

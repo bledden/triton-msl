@@ -53,6 +53,60 @@ def test_preloaded_unlisted_provider_is_inventoried(ambient):
     module._native_guard.verify()
 
 
+def test_loaded_order_uses_the_graph_read_for_each_image(ambient, monkeypatch):
+    import hashlib
+    from triton_msl.backend import _native_dependencies as native
+
+    module, roots, names, first, _ = ambient
+    executable = roots["python-executable"][0]
+    executable.write_bytes(image(dependency(str(first))))
+    names.append(names[0])
+    reads = []
+    original = native._read_image
+
+    def read(path, *args, **kwargs):
+        if kwargs["digest"]:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(native, "_read_image", read)
+    result = module._native_dependencies(roots)
+    assert result["loaded_order"] == tuple(
+        ("native", hashlib.sha256(path.read_bytes()).hexdigest()) for path in (executable, first, executable)
+    )
+    assert reads == [executable.resolve(), first.resolve()]
+
+
+@pytest.mark.parametrize("change", ["replace", "redirect", "second_pass"])
+def test_changed_image_between_graph_passes_refuses(ambient, monkeypatch, change):
+    from triton_msl.backend import _native_dependencies as native
+
+    module, roots, names, first, _ = ambient
+    original = native.dependency_graph
+    link = first.with_name("selected.so")
+    link.symlink_to(first)
+    names[1] = str(link).encode()
+    passes = 0
+
+    def graph(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        if change == "second_pass" and passes == 2:
+            first.write_bytes(image(payload=b"changed"))
+        result = original(*args, **kwargs)
+        if change == "replace":
+            first.write_bytes(image(payload=b"changed"))
+        if change == "redirect":
+            link.unlink()
+            link.symlink_to(roots["python-executable"][0])
+        return result
+
+    monkeypatch.setattr(native, "dependency_graph", graph)
+    with pytest.raises(RuntimeError, match="changed during"):
+        module._native_dependencies(roots)
+    assert module._native_guard is None
+
+
 def test_preloaded_provider_bytes_change_identity(ambient):
     module, roots, _, first, _ = ambient
     before = module._native_dependencies(roots)

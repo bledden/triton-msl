@@ -93,17 +93,17 @@ def _native_entrypoints(roots):
         # resolved parent. Roots, directories, symlinks and every potential
         # native entry retain full strict resolution. Never use cached dirent
         # metadata: a missing/inaccessible child must still refuse discovery.
-        if not canonical_parent:
-            path = path.resolve(strict=True)
-        else:
+        if canonical_parent:
             mode = path.lstat().st_mode
             if (
-                not stat.S_ISREG(mode)
-                or path.suffix == ".so"
-                or path == roots["python-executable"][0]
-                or path in explicit
+                stat.S_ISREG(mode)
+                and path.suffix != ".so"
+                and path != roots["python-executable"][0]
+                and path not in explicit
             ):
-                path = path.resolve(strict=True)
+                # The fresh lstat already ruled out directories and links.
+                return
+        path = path.resolve(strict=True)
         if path in visited:
             return
         visited.add(path)
@@ -130,7 +130,8 @@ def _native_entrypoints(roots):
 
 def _native_dependencies(roots, observer=None):
     global _native_guard
-    from ._native_dependencies import dependency_graph, parse_image, _read_image, _system
+    from ._native_dependencies import dependency_graph, _read_image, _system
+    from ._toolchain_contract import _file_state
     import platform
 
     if sys.platform != "darwin":
@@ -141,14 +142,24 @@ def _native_dependencies(roots, observer=None):
     seeds = _native_entrypoints(roots)
     executable = roots["python-executable"][0]
     loaded = _loaded_native_images()
-    read, options = parse_image, {}
-    if observer is not None:
-        # The identity record needs each image's state when its bytes were
-        # hashed and every path answer the graph used; neither changes them.
-        def read(path, cpu_type):
-            return _read_image(path, cpu_type, digest=True, digest_observer=observer.image)
+    # The graph already reads every loaded image in full to resolve install
+    # names. Bind order to those very bytes, local to this inventory only.
+    images = {}
 
-        options = {"image_reader": read, "probe_observer": observer.probe}
+    def remember(path, fd, before, opened, after, digest):
+        state = _file_state(after)
+        observed = state, digest
+        if _file_state(opened) != state or images.setdefault(path, observed) != observed:
+            raise RuntimeError(f"native image changed during content inventory: {path}")
+        if observer is not None:
+            observer.image(path, fd, before, opened, after, digest)
+
+    def read(path, cpu_type):
+        return _read_image(path, cpu_type, digest=True, digest_observer=remember)
+
+    options = {"image_reader": read}
+    if observer is not None:
+        options["probe_observer"] = observer.probe
     # Dylibs inherit an importing extension's RPATH stack. Treating every dylib
     # as a separately dlopened entry loses that context (e.g. MLX libjaccl).
     # All package bytes are still inventoried. An application can also have
@@ -161,7 +172,13 @@ def _native_dependencies(roots, observer=None):
         for name, path in zip(names, loaded_paths):
             observer.probe("present", name, path)
     rows, providers = dependency_graph(seeds, cpu_type=cpu, executable=executable, loaded_paths=loaded_paths, **options)
-    ambient = []
+    ambient = list(dict.fromkeys(path for path in loaded_paths if path not in providers))
+    if ambient:
+        # Resolve dependencies of loaded images outside the original graph too.
+        rows, providers = dependency_graph(
+            [*seeds, *ambient], cpu_type=cpu, executable=executable, loaded_paths=loaded_paths, **options
+        )
+    expected_paths = iter(loaded_paths)
     order = []
     for raw in loaded:
         name = os.fsdecode(raw)
@@ -172,15 +189,9 @@ def _native_dependencies(roots, observer=None):
         # Binding loaded order prevents different provider/interposition orders
         # from accidentally sharing a persistent product key. Paths remain a
         # live guard, not persistent relocation identity; contents are hashed.
-        order.append(("native", read(path, cpu).digest))
-        if path not in providers and path not in ambient:
-            ambient.append(path)
-    if ambient:
-        # Use the existing closed resolver, including its RPATH/ambiguity and
-        # malformed-image refusals. Never auto-certify a directory or all .so's.
-        rows, providers = dependency_graph(
-            [*seeds, *ambient], cpu_type=cpu, executable=executable, loaded_paths=loaded_paths, **options
-        )
+        if path != next(expected_paths) or path not in images or _file_state(path.stat()) != images[path][0]:
+            raise RuntimeError(f"native image changed during content inventory: {path}")
+        order.append(("native", images[path][1]))
     guard = _LoadedNativeGuard(providers)
     guard.verify()
     if _loaded_native_images() != loaded:
