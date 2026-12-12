@@ -10270,8 +10270,20 @@ class GenericLowerer(
             _refuse("at most one boolean mask load (ambiguous biased attention)")
         has_mask = len(mask_loads) == 1
         m_res = None
+        mask_addr = mask_loads[0].operand_ids[0] if has_mask else None
         if has_mask:
-            m_res = resolve_1d(mask_loads[0].operand_ids[0])
+            cast_op = op_by_id.get(mask_addr)
+            if (
+                cast_op is not None
+                and cast_op.op == "tt.bitcast"
+                and len(cast_op.operand_ids or []) == 1
+                and "!tt.ptr<i8>" in (cast_op.type_str or "")
+                and cast_op.operand_ids[0] in blockarg_init
+            ):
+                initial = op_by_id.get(skip_layout(cast_op.operand_ids[0]))
+                if initial is not None and "!tt.ptr<i1>" in (initial.type_str or ""):
+                    mask_addr = cast_op.operand_ids[0]
+            m_res = resolve_1d(mask_addr)
             if m_res is None:
                 _refuse("the mask pointer/strides")
 
@@ -10324,7 +10336,7 @@ class GenericLowerer(
                     return ar.index
             return None
 
-        mask_div = _mask_batch_divisor(mask_loads[0].operand_ids[0]) if has_mask else None
+        mask_div = _mask_batch_divisor(mask_addr) if has_mask else None
 
         # Runtime Q-scale: mulf(load(Q), splat(scale_arg)). For fp16/bf16 inputs the
         # scale is cast to the input dtype first (tl.full([1], sm_scale, dtype=q.dtype)
@@ -10651,6 +10663,21 @@ class GenericLowerer(
             op = op_by_id.get(mid)
             if op is not None and op.op in ("tt.get_program_id", "tt.program_id"):
                 return C1
+            # A batch coordinate with its stride folded to one: program_id // H added to the
+            # pointer as it is (the mask of a one-token sequence has unit strides on every
+            # axis). Only the stride is read here; the witness proves which coordinate the
+            # address uses.
+            if op is not None and op.op in ("arith.divsi", "arith.divui") and len(op.operand_ids or []) == 2:
+                num = op_by_id.get(op.operand_ids[0])
+                den = arg_by_id.get(op.operand_ids[1])
+                if (
+                    num is not None
+                    and num.op in ("tt.get_program_id", "tt.program_id")
+                    and den is not None
+                    and not den.is_ptr
+                    and str(den.type_str) == "i32"
+                ):
+                    return C1
             pair = split_stride(op)
             return pair[1] if pair is not None else None
 
@@ -10883,6 +10910,9 @@ class GenericLowerer(
 
             def _muli_off(muli_id):
                 m = op_by_id.get(muli_id)
+                if m is not None and m.op in ("tt.get_program_id", "tt.program_id"):
+                    # The coordinate itself, its stride folded to one (a tensor one token long).
+                    return muli_id
                 if m is None or m.op != "arith.muli":
                     return None
                 pair = split_stride(m)
@@ -12738,6 +12768,14 @@ class GenericLowerer(
                             and step.attrs.get("value") == 1
                         ):
                             adv = _res[1][1]
+                    if adv is None and not loops:
+                        # Triton folds the single-iteration i loop of a one-token sequence
+                        # away. The proofs below read the loop's accumulated outputs, and
+                        # have no loop-free form.
+                        _refuse(
+                            "the i loop (a sequence of one token folds it away; the bias "
+                            "gradient of a single token is not supported)"
+                        )
                     if adv is None:
                         _refuse("an i-loop advance stride")
                 _res[1][1] = adv
@@ -13759,6 +13797,8 @@ class GenericLowerer(
             for rid in getattr(o, "result_ids", None) or []:
                 by_id[rid] = o
         arg_by_id = {a.id: a for a in self.graph.args}
+        mask_cast = self._fa_bool_mask_cast(ops)
+        mask_cast = mask_cast.id if mask_cast is not None else None
 
         def _scalar_arg(vid):
             a = arg_by_id.get(self._strip_wrappers(vid, by_id, casts))
@@ -13816,6 +13856,10 @@ class GenericLowerer(
         def _address(role, access, ptr_index):
             """(offsets, carried block arg or None) of an access rooted at ``ptr_index``."""
             offsets, bid, cur = [], None, access.operand_ids[0]
+            if role == "Mask" and cur == mask_cast:
+                # A bool mask's load address: the i1 pointer cast to bytes at the load. The
+                # cast moves nothing, so the address is the i1 pointer's (one byte a key).
+                cur = by_id[cur].operand_ids[0]
             for _ in range(64):
                 arg = arg_by_id.get(cur)
                 if arg is not None:
@@ -13985,6 +14029,9 @@ class GenericLowerer(
         def _rooted_at(access, limit=64):
             cur = access.operand_ids[0]
             for _ in range(limit):
+                if cur == mask_cast:
+                    cur = by_id[cur].operand_ids[0]
+                    continue
                 if cur in arg_by_id:
                     return arg_by_id[cur].index
                 if cur in carried:
@@ -14689,6 +14736,52 @@ class GenericLowerer(
         self._prescan_stores()
         return msl
 
+    @staticmethod
+    def _fa_bool_mask_cast(ops):
+        """The body's one cast, when it is the address of a bool mask's load; else None.
+
+        A ``torch.bool`` mask arrives as ``!tt.ptr<i1>``. The source carries that pointer
+        around its key loop and casts it to ``!tt.ptr<i8>`` at the load, then compares the
+        byte with zero. The cast changes no address and no byte: the load reads the mask's
+        own bytes, which is the read the mask role's proofs and the address witness check
+        (the witness evaluates the cast). Admitted here is exactly that: one ``tt.bitcast``,
+        from a pointer the loop carries (or an operation defines) with ``i1`` elements, to
+        ``i8`` elements, whose result has one user, a ``tt.load`` that takes it as its
+        address and nowhere else. Any other cast stays outside the vocabulary.
+        """
+        casts = [s for s in ops if s.op == "tt.bitcast"]
+        if len(casts) != 1:
+            return None
+        cast = casts[0]
+        if len(cast.operand_ids or []) != 1 or "!tt.ptr<i8>" not in (cast.type_str or ""):
+            return None
+        if "!tt.ptr<i1>" in (cast.type_str or ""):
+            return None
+        by_id = {s.id: s for s in ops}
+        carried = {}
+        for loop in ops:
+            if loop.op == "scf.for":
+                bids = (loop.attrs or {}).get("block_arg_ids", [])
+                for i, init in enumerate(list(loop.operand_ids or [])[3:]):
+                    if i + 1 < len(bids):
+                        carried[bids[i + 1]] = init
+        source, seen = cast.operand_ids[0], set()
+        while source in carried and source not in seen:
+            seen.add(source)
+            source = carried[source]
+        producer = by_id.get(source)
+        if producer is None or "!tt.ptr<i1>" not in (producer.type_str or ""):
+            return None
+        users = [s for s in ops if cast.id in (s.operand_ids or [])]
+        if (
+            len(users) != 1
+            or users[0].op != "tt.load"
+            or users[0].operand_ids[0] != cast.id
+            or list(users[0].operand_ids).count(cast.id) != 1
+        ):
+            return None
+        return cast
+
     def _fa_verify_value_paths(
         self,
         *,
@@ -14887,7 +14980,10 @@ class GenericLowerer(
             "ttg.local_load",
             "ttg.memdesc_trans",
         }
-        _foreign_effects = sorted({s.op for s in _all if s.op not in _effect_vocabulary})
+        _foreign_effects = sorted(
+            {s.op for s in _all if s.op not in _effect_vocabulary}
+            - ({"tt.bitcast"} if self._fa_bool_mask_cast(_all) is not None else set())
+        )
         if _foreign_effects:
             raise MetalNonRecoverableError(
                 f"FlashAttention effect proof cannot replay {_foreign_effects}; "

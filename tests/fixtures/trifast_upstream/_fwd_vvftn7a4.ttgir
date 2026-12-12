@@ -1,0 +1,218 @@
+#blocked = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "metal:apple-m4", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @_fwd(%o_ptr: !tt.ptr<f32>, %stride_oh: i32, %stride_om: i32, %stride_on: i32, %stride_od: i32, %lse_ptr: !tt.ptr<f32>, %stride_lseh: i32, %stride_lsem: i32, %stride_lsen: i32, %q_ptr: !tt.ptr<f32>, %stride_qh: i32, %stride_qm: i32, %stride_qn: i32, %stride_qd: i32, %k_ptr: !tt.ptr<f32>, %stride_kh: i32, %stride_km: i32, %stride_kn: i32, %stride_kd: i32, %v_ptr: !tt.ptr<f32>, %stride_vh: i32, %stride_vm: i32, %stride_vn: i32, %stride_vd: i32, %b_ptr: !tt.ptr<f32>, %stride_bh: i32, %stride_bm: i32, %stride_bn: i32, %mask_ptr: !tt.ptr<i1>, %stride_maskh: i32, %stride_maskm: i32, %stride_maskn: i32, %sm_scale: f32, %neg_inf: f32, %N: i32, %H: i32) attributes {noinline = false} {
+    %scores_max = arith.constant dense<0xFF800000> : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %sm_denom = arith.constant dense<0.000000e+00> : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %acc = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
+    %cst = arith.constant dense<1.44269502> : tensor<32x32xf32, #blocked>
+    %lse = arith.constant dense<0.693147182> : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %cst_0 = arith.constant dense<0> : tensor<32xi8, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %pid_j = tt.get_program_id x : i32
+    %pid_i = tt.get_program_id y : i32
+    %pid_h = tt.get_program_id z : i32
+    %mask_start_h = arith.divsi %pid_h, %H : i32
+    %start_j = arith.muli %pid_j, %c32_i32 : i32
+    %k_idxs = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %k_idxs_1 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %k_idxs_2 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %k_idxs_3 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+    %k_idxs_4 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #blocked2>
+    %j_idxs = tt.splat %start_j : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %j_idxs_5 = tt.splat %start_j : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %j_idxs_6 = tt.splat %start_j : i32 -> tensor<32xi32, #blocked2>
+    %j_idxs_7 = arith.addi %k_idxs, %j_idxs : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %j_idxs_8 = arith.addi %k_idxs_1, %j_idxs_5 : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %j_idxs_9 = arith.addi %k_idxs_4, %j_idxs_6 : tensor<32xi32, #blocked2>
+    %base_q_ptr = arith.muli %pid_h, %stride_qh : i32
+    %base_q_ptr_10 = tt.addptr %q_ptr, %base_q_ptr : !tt.ptr<f32>, i32
+    %base_q_ptr_11 = arith.muli %pid_i, %stride_qm : i32
+    %base_q_ptr_12 = tt.addptr %base_q_ptr_10, %base_q_ptr_11 : !tt.ptr<f32>, i32
+    %q_ptrs = tt.expand_dims %j_idxs_8 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xi32, #blocked1>
+    %q_ptrs_13 = tt.splat %stride_qn : i32 -> tensor<32x1xi32, #blocked1>
+    %q_ptrs_14 = arith.muli %q_ptrs, %q_ptrs_13 : tensor<32x1xi32, #blocked1>
+    %q_ptrs_15 = tt.splat %base_q_ptr_12 : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>, #blocked1>
+    %q_ptrs_16 = tt.addptr %q_ptrs_15, %q_ptrs_14 : tensor<32x1x!tt.ptr<f32>, #blocked1>, tensor<32x1xi32, #blocked1>
+    %q_ptrs_17 = tt.expand_dims %k_idxs_3 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>> -> tensor<1x32xi32, #blocked1>
+    %q_ptrs_18 = tt.splat %stride_qd : i32 -> tensor<1x32xi32, #blocked1>
+    %q_ptrs_19 = arith.muli %q_ptrs_17, %q_ptrs_18 : tensor<1x32xi32, #blocked1>
+    %q_ptrs_20 = tt.broadcast %q_ptrs_16 : tensor<32x1x!tt.ptr<f32>, #blocked1> -> tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %q_ptrs_21 = tt.broadcast %q_ptrs_19 : tensor<1x32xi32, #blocked1> -> tensor<32x32xi32, #blocked1>
+    %q_ptrs_22 = tt.addptr %q_ptrs_20, %q_ptrs_21 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+    %base_kt_ptr = arith.muli %pid_h, %stride_kh : i32
+    %base_kt_ptr_23 = tt.addptr %k_ptr, %base_kt_ptr : !tt.ptr<f32>, i32
+    %base_kt_ptr_24 = arith.muli %pid_i, %stride_km : i32
+    %base_kt_ptr_25 = tt.addptr %base_kt_ptr_23, %base_kt_ptr_24 : !tt.ptr<f32>, i32
+    %kt_ptrs = tt.expand_dims %k_idxs_1 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xi32, #blocked1>
+    %kt_ptrs_26 = tt.splat %stride_kd : i32 -> tensor<32x1xi32, #blocked1>
+    %kt_ptrs_27 = arith.muli %kt_ptrs, %kt_ptrs_26 : tensor<32x1xi32, #blocked1>
+    %kt_ptrs_28 = tt.splat %base_kt_ptr_25 : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>, #blocked1>
+    %kt_ptrs_29 = tt.addptr %kt_ptrs_28, %kt_ptrs_27 : tensor<32x1x!tt.ptr<f32>, #blocked1>, tensor<32x1xi32, #blocked1>
+    %kt_ptrs_30 = tt.splat %stride_kn : i32 -> tensor<1x32xi32, #blocked1>
+    %kt_ptrs_31 = arith.muli %q_ptrs_17, %kt_ptrs_30 : tensor<1x32xi32, #blocked1>
+    %kt_ptrs_32 = tt.broadcast %kt_ptrs_29 : tensor<32x1x!tt.ptr<f32>, #blocked1> -> tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %kt_ptrs_33 = tt.broadcast %kt_ptrs_31 : tensor<1x32xi32, #blocked1> -> tensor<32x32xi32, #blocked1>
+    %kt_ptrs_34 = tt.addptr %kt_ptrs_32, %kt_ptrs_33 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+    %base_b_ptr = arith.muli %pid_h, %stride_bh : i32
+    %base_b_ptr_35 = tt.addptr %b_ptr, %base_b_ptr : !tt.ptr<f32>, i32
+    %b_ptrs = tt.splat %stride_bm : i32 -> tensor<32x1xi32, #blocked1>
+    %b_ptrs_36 = arith.muli %q_ptrs, %b_ptrs : tensor<32x1xi32, #blocked1>
+    %b_ptrs_37 = tt.splat %base_b_ptr_35 : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>, #blocked1>
+    %b_ptrs_38 = tt.addptr %b_ptrs_37, %b_ptrs_36 : tensor<32x1x!tt.ptr<f32>, #blocked1>, tensor<32x1xi32, #blocked1>
+    %b_ptrs_39 = tt.splat %stride_bn : i32 -> tensor<1x32xi32, #blocked1>
+    %b_ptrs_40 = arith.muli %q_ptrs_17, %b_ptrs_39 : tensor<1x32xi32, #blocked1>
+    %b_ptrs_41 = tt.broadcast %b_ptrs_38 : tensor<32x1x!tt.ptr<f32>, #blocked1> -> tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %b_ptrs_42 = tt.broadcast %b_ptrs_40 : tensor<1x32xi32, #blocked1> -> tensor<32x32xi32, #blocked1>
+    %b_ptrs_43 = tt.addptr %b_ptrs_41, %b_ptrs_42 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+    %base_v_ptr = arith.muli %pid_h, %stride_vh : i32
+    %base_v_ptr_44 = tt.addptr %v_ptr, %base_v_ptr : !tt.ptr<f32>, i32
+    %base_v_ptr_45 = arith.muli %pid_i, %stride_vm : i32
+    %base_v_ptr_46 = tt.addptr %base_v_ptr_44, %base_v_ptr_45 : !tt.ptr<f32>, i32
+    %v_ptrs = tt.splat %stride_vn : i32 -> tensor<32x1xi32, #blocked1>
+    %v_ptrs_47 = arith.muli %kt_ptrs, %v_ptrs : tensor<32x1xi32, #blocked1>
+    %v_ptrs_48 = tt.splat %base_v_ptr_46 : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>, #blocked1>
+    %v_ptrs_49 = tt.addptr %v_ptrs_48, %v_ptrs_47 : tensor<32x1x!tt.ptr<f32>, #blocked1>, tensor<32x1xi32, #blocked1>
+    %v_ptrs_50 = tt.splat %stride_vd : i32 -> tensor<1x32xi32, #blocked1>
+    %v_ptrs_51 = arith.muli %q_ptrs_17, %v_ptrs_50 : tensor<1x32xi32, #blocked1>
+    %v_ptrs_52 = tt.broadcast %v_ptrs_49 : tensor<32x1x!tt.ptr<f32>, #blocked1> -> tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %v_ptrs_53 = tt.broadcast %v_ptrs_51 : tensor<1x32xi32, #blocked1> -> tensor<32x32xi32, #blocked1>
+    %v_ptrs_54 = tt.addptr %v_ptrs_52, %v_ptrs_53 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+    %base_lse_ptr = arith.muli %pid_h, %stride_lseh : i32
+    %base_lse_ptr_55 = tt.addptr %lse_ptr, %base_lse_ptr : !tt.ptr<f32>, i32
+    %base_lse_ptr_56 = arith.muli %pid_i, %stride_lsem : i32
+    %base_lse_ptr_57 = tt.addptr %base_lse_ptr_55, %base_lse_ptr_56 : !tt.ptr<f32>, i32
+    %lse_ptrs = tt.splat %stride_lsen : i32 -> tensor<32xi32, #blocked2>
+    %lse_ptrs_58 = arith.muli %j_idxs_9, %lse_ptrs : tensor<32xi32, #blocked2>
+    %lse_ptrs_59 = tt.splat %base_lse_ptr_57 : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #blocked2>
+    %lse_ptrs_60 = tt.addptr %lse_ptrs_59, %lse_ptrs_58 : tensor<32x!tt.ptr<f32>, #blocked2>, tensor<32xi32, #blocked2>
+    %base_mask_ptr = arith.muli %mask_start_h, %stride_maskh : i32
+    %base_mask_ptr_61 = tt.addptr %mask_ptr, %base_mask_ptr : !tt.ptr<i1>, i32
+    %mask_ptrs = arith.muli %pid_i, %stride_maskm : i32
+    %mask_ptrs_62 = tt.addptr %base_mask_ptr_61, %mask_ptrs : !tt.ptr<i1>, i32
+    %mask_ptrs_63 = tt.splat %stride_maskn : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %mask_ptrs_64 = arith.muli %k_idxs_2, %mask_ptrs_63 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %mask_ptrs_65 = tt.splat %mask_ptrs_62 : !tt.ptr<i1> -> tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %mask_ptrs_66 = tt.addptr %mask_ptrs_65, %mask_ptrs_64 : tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %base_o_ptr = arith.muli %pid_h, %stride_oh : i32
+    %base_o_ptr_67 = tt.addptr %o_ptr, %base_o_ptr : !tt.ptr<f32>, i32
+    %base_o_ptr_68 = arith.muli %pid_i, %stride_om : i32
+    %base_o_ptr_69 = tt.addptr %base_o_ptr_67, %base_o_ptr_68 : !tt.ptr<f32>, i32
+    %o_ptrs = tt.splat %stride_on : i32 -> tensor<32x1xi32, #blocked1>
+    %o_ptrs_70 = arith.muli %q_ptrs, %o_ptrs : tensor<32x1xi32, #blocked1>
+    %o_ptrs_71 = tt.splat %base_o_ptr_69 : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>, #blocked1>
+    %o_ptrs_72 = tt.addptr %o_ptrs_71, %o_ptrs_70 : tensor<32x1x!tt.ptr<f32>, #blocked1>, tensor<32x1xi32, #blocked1>
+    %o_ptrs_73 = tt.splat %stride_od : i32 -> tensor<1x32xi32, #blocked1>
+    %o_ptrs_74 = arith.muli %q_ptrs_17, %o_ptrs_73 : tensor<1x32xi32, #blocked1>
+    %o_ptrs_75 = tt.broadcast %o_ptrs_72 : tensor<32x1x!tt.ptr<f32>, #blocked1> -> tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %o_ptrs_76 = tt.broadcast %o_ptrs_74 : tensor<1x32xi32, #blocked1> -> tensor<32x32xi32, #blocked1>
+    %o_ptrs_77 = tt.addptr %o_ptrs_75, %o_ptrs_76 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+    %mask_j = tt.splat %N : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %mask_j_78 = tt.splat %N : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %mask_j_79 = tt.splat %N : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %mask_j_80 = tt.splat %N : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+    %mask_j_81 = tt.splat %N : i32 -> tensor<32xi32, #blocked2>
+    %mask_j_82 = arith.cmpi slt, %j_idxs_7, %mask_j : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %mask_j_83 = arith.cmpi slt, %j_idxs_8, %mask_j_78 : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+    %mask_j_84 = arith.cmpi slt, %j_idxs_9, %mask_j_81 : tensor<32xi32, #blocked2>
+    %q_block = tt.expand_dims %mask_j_82 {axis = 1 : i32} : tensor<32xi1, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xi1, #blocked>
+    %q_block_85 = tt.expand_dims %mask_j_83 {axis = 1 : i32} : tensor<32xi1, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xi1, #blocked1>
+    %q_block_86 = tt.broadcast %q_block : tensor<32x1xi1, #blocked> -> tensor<32x32xi1, #blocked>
+    %q_block_87 = tt.broadcast %q_block_85 : tensor<32x1xi1, #blocked1> -> tensor<32x32xi1, #blocked1>
+    %q_block_88 = tt.load %q_ptrs_22, %q_block_87 : tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %q_block_89 = tt.splat %sm_scale : f32 -> tensor<32x32xf32, #blocked1>
+    %q_block_90 = arith.mulf %q_block_88, %q_block_89 : tensor<32x32xf32, #blocked1>
+    %q_block_91 = ttg.local_alloc %q_block_90 : (tensor<32x32xf32, #blocked1>) -> !ttg.memdesc<32x32xf32, #shared, #smem>
+    %acc_92:7 = scf.for %start_k = %c0_i32 to %N step %c32_i32 iter_args(%kt_ptrs_98 = %kt_ptrs_34, %b_ptrs_99 = %b_ptrs_43, %v_ptrs_100 = %v_ptrs_54, %scores_max_101 = %scores_max, %sm_denom_102 = %sm_denom, %acc_103 = %acc, %mask_ptrs_104 = %mask_ptrs_66) -> (tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>, tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>, tensor<32x32xf32, #blocked>, tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>>)  : i32 {
+      %mask_k = tt.splat %start_k : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %mask_k_105 = tt.splat %start_k : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+      %mask_k_106 = tt.splat %start_k : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+      %mask_k_107 = arith.addi %k_idxs_2, %mask_k : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %mask_k_108 = arith.addi %k_idxs_3, %mask_k_105 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+      %mask_k_109 = arith.addi %k_idxs_1, %mask_k_106 : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+      %mask_k_110 = arith.cmpi slt, %mask_k_107, %mask_j_79 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %mask_k_111 = arith.cmpi slt, %mask_k_108, %mask_j_80 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>
+      %mask_k_112 = arith.cmpi slt, %mask_k_109, %mask_j_78 : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked1}>>
+      %kt_block = tt.expand_dims %mask_k_110 {axis = 0 : i32} : tensor<32xi1, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi1, #blocked>
+      %kt_block_113 = tt.expand_dims %mask_k_111 {axis = 0 : i32} : tensor<32xi1, #ttg.slice<{dim = 0, parent = #blocked1}>> -> tensor<1x32xi1, #blocked1>
+      %kt_block_114 = tt.broadcast %kt_block : tensor<1x32xi1, #blocked> -> tensor<32x32xi1, #blocked>
+      %kt_block_115 = tt.broadcast %kt_block_113 : tensor<1x32xi1, #blocked1> -> tensor<32x32xi1, #blocked1>
+      %kt_block_116 = tt.load %kt_ptrs_98, %kt_block_115 : tensor<32x32x!tt.ptr<f32>, #blocked1>
+      %kt_block_117 = ttg.local_alloc %kt_block_116 : (tensor<32x32xf32, #blocked1>) -> !ttg.memdesc<32x32xf32, #shared, #smem>
+      %b_block = arith.andi %q_block_86, %kt_block_114 : tensor<32x32xi1, #blocked>
+      %b_block_118 = arith.andi %q_block_87, %kt_block_115 : tensor<32x32xi1, #blocked1>
+      %b_block_119 = tt.load %b_ptrs_99, %b_block_118 : tensor<32x32x!tt.ptr<f32>, #blocked1>
+      %m_block = tt.bitcast %mask_ptrs_104 : tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<32x!tt.ptr<i8>, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %m_block_120 = tt.load %m_block, %mask_k_110 cacheModifier = cg : tensor<32x!tt.ptr<i8>, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %m_block_121 = arith.cmpi ne, %m_block_120, %cst_0 : tensor<32xi8, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %q_block_122 = ttg.local_load %q_block_91 : !ttg.memdesc<32x32xf32, #shared, #smem> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+      %kt_block_123 = ttg.local_load %kt_block_117 : !ttg.memdesc<32x32xf32, #shared, #smem> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+      %b_block_124 = ttg.convert_layout %b_block_119 : tensor<32x32xf32, #blocked1> -> tensor<32x32xf32, #blocked>
+      %scores = tt.dot %q_block_122, %kt_block_123, %b_block_124 : tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<32x32xf32, #blocked>
+      %scores_125 = arith.mulf %scores, %cst : tensor<32x32xf32, #blocked>
+      %scores_126 = tt.expand_dims %m_block_121 {axis = 0 : i32} : tensor<32xi1, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi1, #blocked>
+      %scores_127 = tt.splat %neg_inf : f32 -> tensor<32x32xf32, #blocked>
+      %scores_128 = tt.broadcast %scores_126 : tensor<1x32xi1, #blocked> -> tensor<32x32xi1, #blocked>
+      %scores_129 = arith.select %scores_128, %scores_127, %scores_125 : tensor<32x32xi1, #blocked>, tensor<32x32xf32, #blocked>
+      %scores_130 = arith.select %b_block, %scores_129, %scores_127 : tensor<32x32xi1, #blocked>, tensor<32x32xf32, #blocked>
+      %block_max = "tt.reduce"(%scores_130) <{axis = 1 : i32}> ({
+      ^bb0(%block_max_160: f32, %block_max_161: f32):
+        %block_max_162 = arith.maxnumf %block_max_160, %block_max_161 : f32
+        tt.reduce.return %block_max_162 : f32
+      }) : (tensor<32x32xf32, #blocked>) -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %block_max_131 = arith.maxnumf %scores_max_101, %block_max : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %scores_132 = tt.expand_dims %block_max_131 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xf32, #blocked>
+      %scores_133 = tt.broadcast %scores_132 : tensor<32x1xf32, #blocked> -> tensor<32x32xf32, #blocked>
+      %scores_134 = arith.subf %scores_130, %scores_133 : tensor<32x32xf32, #blocked>
+      %exp_scores = math.exp2 %scores_134 : tensor<32x32xf32, #blocked>
+      %exp_scores_135 = ttg.local_alloc %exp_scores : (tensor<32x32xf32, #blocked>) -> !ttg.memdesc<32x32xf32, #shared, #smem>
+      %summed_exp_scores = "tt.reduce"(%exp_scores) <{axis = 1 : i32}> ({
+      ^bb0(%summed_exp_scores_160: f32, %summed_exp_scores_161: f32):
+        %summed_exp_scores_162 = arith.addf %summed_exp_scores_160, %summed_exp_scores_161 : f32
+        tt.reduce.return %summed_exp_scores_162 : f32
+      }) : (tensor<32x32xf32, #blocked>) -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %exp_scale = arith.subf %scores_max_101, %block_max_131 : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %exp_scale_136 = math.exp2 %exp_scale : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %sm_denom_137 = arith.mulf %sm_denom_102, %exp_scale_136 : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %sm_denom_138 = arith.addf %sm_denom_137, %summed_exp_scores : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+      %acc_139 = tt.expand_dims %exp_scale_136 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xf32, #blocked>
+      %acc_140 = tt.broadcast %acc_139 : tensor<32x1xf32, #blocked> -> tensor<32x32xf32, #blocked>
+      %acc_141 = arith.mulf %acc_103, %acc_140 : tensor<32x32xf32, #blocked>
+      %v_block = tt.expand_dims %mask_k_112 {axis = 1 : i32} : tensor<32xi1, #ttg.slice<{dim = 1, parent = #blocked1}>> -> tensor<32x1xi1, #blocked1>
+      %v_block_142 = tt.broadcast %v_block : tensor<32x1xi1, #blocked1> -> tensor<32x32xi1, #blocked1>
+      %v_block_143 = tt.load %v_ptrs_100, %v_block_142 : tensor<32x32x!tt.ptr<f32>, #blocked1>
+      %v_block_144 = ttg.local_alloc %v_block_143 : (tensor<32x32xf32, #blocked1>) -> !ttg.memdesc<32x32xf32, #shared, #smem>
+      %exp_scores_145 = ttg.local_load %exp_scores_135 : !ttg.memdesc<32x32xf32, #shared, #smem> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+      %v_block_146 = ttg.local_load %v_block_144 : !ttg.memdesc<32x32xf32, #shared, #smem> -> tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+      %acc_147 = tt.dot %exp_scores_145, %v_block_146, %acc_141 : tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<32x32xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<32x32xf32, #blocked>
+      %kt_ptrs_148 = arith.muli %stride_kn, %c32_i32 : i32
+      %kt_ptrs_149 = tt.splat %kt_ptrs_148 : i32 -> tensor<32x32xi32, #blocked1>
+      %kt_ptrs_150 = tt.addptr %kt_ptrs_98, %kt_ptrs_149 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+      %v_ptrs_151 = arith.muli %stride_vn, %c32_i32 : i32
+      %v_ptrs_152 = tt.splat %v_ptrs_151 : i32 -> tensor<32x32xi32, #blocked1>
+      %v_ptrs_153 = tt.addptr %v_ptrs_100, %v_ptrs_152 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+      %b_ptrs_154 = arith.muli %stride_bn, %c32_i32 : i32
+      %b_ptrs_155 = tt.splat %b_ptrs_154 : i32 -> tensor<32x32xi32, #blocked1>
+      %b_ptrs_156 = tt.addptr %b_ptrs_99, %b_ptrs_155 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32xi32, #blocked1>
+      %mask_ptrs_157 = arith.muli %stride_maskn, %c32_i32 : i32
+      %mask_ptrs_158 = tt.splat %mask_ptrs_157 : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+      %mask_ptrs_159 = tt.addptr %mask_ptrs_104, %mask_ptrs_158 : tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+      scf.yield %kt_ptrs_150, %b_ptrs_156, %v_ptrs_153, %block_max_131, %sm_denom_138, %acc_147, %mask_ptrs_159 : tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32x32x!tt.ptr<f32>, #blocked1>, tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>, tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>, tensor<32x32xf32, #blocked>, tensor<32x!tt.ptr<i1>, #ttg.slice<{dim = 0, parent = #blocked}>>
+    }
+    %normalize = tt.expand_dims %acc_92#4 {axis = 1 : i32} : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xf32, #blocked>
+    %normalize_93 = tt.broadcast %normalize : tensor<32x1xf32, #blocked> -> tensor<32x32xf32, #blocked>
+    %normalize_94 = arith.divf %acc_92#5, %normalize_93 : tensor<32x32xf32, #blocked>
+    %0 = ttg.convert_layout %normalize_94 : tensor<32x32xf32, #blocked> -> tensor<32x32xf32, #blocked1>
+    tt.store %o_ptrs_77, %0, %q_block_87 : tensor<32x32x!tt.ptr<f32>, #blocked1>
+    %lse_95 = arith.mulf %acc_92#3, %lse : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %lse_96 = math.log %acc_92#4 : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %lse_97 = arith.addf %lse_95, %lse_96 : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %1 = ttg.convert_layout %lse_97 : tensor<32xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32xf32, #blocked2>
+    tt.store %lse_ptrs_60, %1, %mask_j_84 : tensor<32x!tt.ptr<f32>, #blocked2>
+    tt.return
+  }
+}

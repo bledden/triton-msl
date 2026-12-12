@@ -19,3 +19,26 @@ _bwd_b_jit.ttgir: the same upstream kernel as plain Triton JIT specializes it fo
 (float32, bool mask, 32x32 blocks, head 32, one warp, unit strides folded), captured on 2026-12-12 with
 TRITON_KERNEL_DUMP from the device validation harness, location attributes removed.
   original c0eb982cd87c7111... (sha256 prefix), file here 1b85ac813d02ed15...
+
+_fwd_2zx5cq75.ttgir and _fwd_vvftn7a4.ttgir: the unchanged upstream forward kernel, the two specializations
+the same lane's native run compiled (TRITON_CACHE_DIR/<key>/_fwd.ttgir; the key begins with the letters in the
+file name). The first is upstream's own launch (four warps, divisibility hints on its arguments); the second is
+the lane's bare JIT launch of the same kernel. Location attributes and #loc lines removed; nothing else edited.
+The bool mask pointer rides the key loop and is cast to !tt.ptr<i8> at the load, as in the gradient kernels.
+SHA256 of the originals, then of the files here:
+  _fwd_2zx5cq75.ttgir 779a7a82e12457f13311433c2bfa4f6d9e4753e92cea1e00f450ae1dff1f515a
+                      45029539cd4d2168816d5f905c9f36acf4f88c264151f98266455c1b673ab31e
+  _fwd_vvftn7a4.ttgir 558567942bb07c7983ee992b08397d39479ac022633500e68d38dfa90334eeda
+                      e3eb58629a1e55326aa45f9553df322f6c6750b5b1c9c4a4a554131c7973439c
+
+_bwd_q_n1.ttgir and _bwd_b_n1.ttgir: the same upstream gradient kernels as plain Triton JIT specializes them for a
+sequence of ONE token (batch 2, three heads, head dimension 16, float32, bool mask), from the device validation
+harness's run of 2026-12-12 (its TRITON_CACHE_DIR/<key>/). Triton folds the length, every unit stride and the
+single-iteration loop away. Location attributes and #loc lines removed; nothing else edited.
+Cache key, SHA256 of the original, then of the file here:
+  _bwd_q_n1.ttgir TPRKPDWXVJP5OXT5RMZT67SRXGCELVPPKCR7QMTEKNMTQRQLMYCQ
+    671cc6a43c81efb67aade8c512ba75ea8b91ac6456e32ef210d313e8e5003a57
+    9f16b59e706c28c0320d53c7a613f34cf4f157450034436ee23449976f82b95e
+  _bwd_b_n1.ttgir VDSZHY34LNHPC7A7SWBVBTO676WUHBKSQGEO6SDLSEHJ3OBXFNOQ
+    ee16f2200d6b47323dc3963c4815e774dbff8583f4e7015dd2bee542ec0e25d3
+    f7e83f92f70ddff505fa1f3141b59db118684a89712b8207ecd976396329f0c3

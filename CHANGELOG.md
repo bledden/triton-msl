@@ -1283,17 +1283,30 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
 - Carry forward the pure-Python environment-snapshot and tensor-classification
   changes.
 
-- The unchanged upstream TriFast query-gradient and bias-gradient kernels
-  (`_bwd_q`, `_bwd_b`) compile and run through plain Triton JIT. Upstream passes
-  its pair mask as `torch.bool`; the kernels carry the bool pointer around the
-  key loop and cast it to bytes at the load, which the backward recognizer could
-  not follow, so only a fork that rebuilt the pointers compiled. A mask byte
-  other than zero masks its key, as in the source. Checked on an M4 Max against a
-  float64 autograd reference over sequence lengths 17 to 100, head dimensions 16,
-  32 and 64, upstream's ten block configurations of each kernel, and transposed,
-  strided and offset masks. Still refused: the upstream forward kernel, a
-  sequence length of 1, and block configurations beyond 1,024 threads or the
-  32 KB threadgroup memory.
+- The unchanged upstream TriFast forward, query-gradient and bias-gradient
+  kernels (`_fwd`, `_bwd_q`, `_bwd_b`) compile and run through plain Triton JIT.
+  Upstream passes its pair mask as `torch.bool`; the kernels carry the bool
+  pointer around a loop and cast it to bytes at the load, which the attention
+  recognizers could not follow, so only a fork that rebuilt the pointers
+  compiled. Each recognizer now reads through exactly that one cast (the body's
+  only one, used once, as the address of one load), and each kernel gets the
+  shader its `uint8`-mask spelling already got. A mask byte other than zero
+  masks its key, as in the source. Checked on an M4 Max against float64
+  references, with guard words around every output and bool and `uint8` masks
+  over the same storage:
+  - forward: 154 cases, 129 match and 25 are refused. Refused: a sequence of one
+    token (11), a transposed mask (9; upstream's wrapper makes the mask
+    contiguous, so its own call never passes one) and five block configurations
+    whose threadgroup memory exceeds 32 KB.
+  - gradients: 238 cases, 222 match, 14 are refused and 2 cannot be expressed
+    by upstream. Refused: eight block configurations beyond 1,024 threads or
+    32 KB, and the bias gradient of a one-token sequence (6), which is refused
+    by name. The query gradient of a one-token sequence computes.
+  Sequence lengths 17 to 100 (and 1), head dimensions 16, 32 and 64, upstream's
+  ten block configurations of each kernel, and strided and offset masks. What a
+  user of upstream TriFast still has to change is in upstream itself: its
+  module imports assume CUDA at import time. The K/V gradient kernel already
+  compiled.
 
 ### Performance
 

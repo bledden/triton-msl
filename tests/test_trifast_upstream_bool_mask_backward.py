@@ -461,3 +461,73 @@ def test_another_vector_broadcast_through_the_layout_change_refuses(tmp_path):
     # (Refused where the recognition looks for the delta pointer, before the broadcast proof.)
     with pytest.raises(MetalNonRecoverableError, match="delta"):
         lower(text, tmp_path)
+
+
+# ---------------------------------------------------------------------------------------
+# A sequence of one token. Triton folds the length, every unit stride and the one-iteration
+# loop away: the mask's batch offset is ``program_id // H`` added to the pointer as it is.
+# ---------------------------------------------------------------------------------------
+N1_SHA256 = {
+    "_bwd_q_n1.ttgir": "9f16b59e706c28c0320d53c7a613f34cf4f157450034436ee23449976f82b95e",
+    "_bwd_b_n1.ttgir": "f7e83f92f70ddff505fa1f3141b59db118684a89712b8207ecd976396329f0c3",
+}
+N1_BATCH = "%mask_start_h = arith.divsi %pid_h, %H : i32"
+N1_BASE = "%base_mask_ptr = tt.addptr %mask_ptr, %mask_start_h : !tt.ptr<i1>, i32"
+
+
+def n1(name):
+    text = (FIXTURES / f"_bwd_{name}_n1.ttgir").read_text()
+    assert digest(text) == N1_SHA256[f"_bwd_{name}_n1.ttgir"]
+    return text
+
+
+def n1_outcome(text, tmp_path):
+    try:
+        return digest(lower(text, tmp_path)[0]), ""
+    except MetalNonRecoverableError as error:
+        return "refused", str(error)
+
+
+def test_the_single_token_query_gradient_is_lowered_by_its_backward_maker(tmp_path):
+    text = n1("q")
+    assert "scf.for" not in text and "%N: i32" not in text and text.count(N1_BATCH) == 1 == text.count(N1_BASE)
+    shader, low, _ = lower(text, tmp_path)
+    assert "kernel void _bwd_q(" in shader and "backward dQ + delta " in shader
+    assert low._flash_attention[0] == "flash_attention"
+    spelled, _, _ = lower(as_uint8(text), tmp_path)
+    assert spelled == shader
+
+
+def test_the_single_token_bias_gradient_is_refused_by_name(tmp_path):
+    result, why = n1_outcome(n1("b"), tmp_path)
+    assert result == "refused"
+    assert "Biased-FA backward (b)" in why and "a sequence of one token" in why
+    assert n1_outcome(as_uint8(n1("b")), tmp_path)[0] == "refused"
+
+
+N1_EDITS = {
+    # the mask is shared by the heads of one batch entry: program_id(z) // H, nothing else
+    "batch from the row program id": lambda t: sub(t, N1_BATCH, N1_BATCH.replace("%pid_h, %H", "%pid_i, %H")),
+    "batch remainder": lambda t: sub(t, N1_BATCH, N1_BATCH.replace("arith.divsi", "arith.remsi")),
+    "batch divided by a constant": lambda t: sub(t, N1_BATCH, N1_BATCH.replace("%pid_h, %H", "%pid_h, %c32_i32")),
+    "batch not divided": lambda t: sub(t, N1_BASE, N1_BASE.replace("%mask_start_h", "%pid_h")),
+    "batch offset doubled": lambda t: sub(
+        t,
+        N1_BASE,
+        "%twice_h = arith.addi %mask_start_h, %mask_start_h : i32\n    "
+        + N1_BASE.replace("%mask_start_h :", "%twice_h :"),
+    ),
+    "row from the batch program id": lambda t: sub(
+        t,
+        "%mask_ptrs = tt.addptr %base_mask_ptr, %pid_i : !tt.ptr<i1>, i32",
+        "%mask_ptrs = tt.addptr %base_mask_ptr, %pid_h : !tt.ptr<i1>, i32",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(N1_EDITS))
+def test_an_edited_single_token_mask_address_is_refused(tmp_path, name):
+    text = N1_EDITS[name](n1("q"))
+    as_bool, why = n1_outcome(text, tmp_path)
+    as_bytes, _ = n1_outcome(as_uint8(text), tmp_path)
+    assert as_bool == as_bytes == "refused", (name, as_bool, as_bytes, why)
