@@ -1,0 +1,21 @@
+Unchanged upstream TriFast (src/trifast/triton.py at 2d52511), compiled by Triton 3.7.0 for
+metal:apple-m4 during the 2026-12-02 user-kernel lane (runs upstream-native-c585c53-hosted-001 and
+upstream-pure-c585c53-hosted-001, TRITON_CACHE_DIR/*/_bwd_q.ttgir and _bwd_b.ttgir). The native and
+pure copies differ only in source locations. Location attributes and #loc lines are removed here;
+nothing else is edited.
+
+The mask argument is a torch.bool tensor, so it arrives as !tt.ptr<i1>. The kernels carry the mask
+pointer through the key loop (_bwd_q) or the i loop (_bwd_b) and cast it to !tt.ptr<i8> only at the
+load, which Triton then compares with zero.
+
+SHA256 of the original native copies:
+  _bwd_q.ttgir 879438bdb5b6b3acfecb2a0ba00fda46d6031e8e3cca222cadf6077b8ce703da
+  _bwd_b.ttgir a64fa92075126b61356b1947db19ecc6fe477aa664f40294dc38261eb05b5116
+SHA256 of the files here:
+  _bwd_q.ttgir 9da2476e94e70e3533036afc9e6a60e17ec9a2edd0fd6582960d6f49ab2f9771
+  _bwd_b.ttgir ae90d96760a535e6d8e3e28edecd5338237a2a07118a42c547e3d6359445442a
+
+_bwd_b_jit.ttgir: the same upstream kernel as plain Triton JIT specializes it for upstream's own call
+(float32, bool mask, 32x32 blocks, head 32, one warp, unit strides folded), captured on 2026-12-12 with
+TRITON_KERNEL_DUMP from the device validation harness, location attributes removed.
+  original c0eb982cd87c7111... (sha256 prefix), file here 1b85ac813d02ed15...

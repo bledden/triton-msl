@@ -10953,6 +10953,23 @@ class GenericLowerer(
         if len(mask_loads) != 1:
             return None
         mask_addr = mask_loads[0].operand_ids[0]
+        # A bool mask carried around the loop: the source advances the i1 pointer as a loop
+        # argument and casts it to i8 only at the load. The cast has no defining operation
+        # behind it, so resolve_1d cannot see the initial address. Read the carried argument
+        # instead, which resolves to its initial i1 address. Only the recognition reads it:
+        # the load, its value proofs and the address witness keep the source graph, and the
+        # witness evaluates this load's address on every iteration, advance included.
+        cast_op = op_by_id.get(mask_addr)
+        if (
+            cast_op is not None
+            and cast_op.op == "tt.bitcast"
+            and len(cast_op.operand_ids or []) == 1
+            and "!tt.ptr<i8>" in (cast_op.type_str or "")
+            and cast_op.operand_ids[0] in blockarg_init
+        ):
+            initial = op_by_id.get(skip_layout(cast_op.operand_ids[0]))
+            if initial is not None and "!tt.ptr<i1>" in (initial.type_str or ""):
+                mask_addr = cast_op.operand_ids[0]
         m_res = resolve_1d(mask_addr)
         if m_res is None:
             _refuse("the mask pointer")
@@ -11616,7 +11633,11 @@ class GenericLowerer(
                         cur = o.operand_ids[0]
                         continue
                     if o.op == "tt.expand_dims":
-                        return o.operand_ids[0]
+                        # The value that is broadcast, through a change of layout alone: the
+                        # compiler converts a loaded row vector to the product's layout before
+                        # it expands it (seen in the JIT's specialization of the upstream
+                        # dbias kernel; the same vector, element for element).
+                        return _peel_ids(o.operand_ids[0], ("ttg.convert_layout",))
                     return None
                 return None
 
