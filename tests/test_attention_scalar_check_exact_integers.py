@@ -1006,19 +1006,59 @@ def test_the_gate_answers_as_the_statements_do_at_the_recursion_limit(gate, monk
     assert "the scalar domain could not be evaluated (RecursionError)" in without
 
 
+HOOKED = r"""
+import json, sys
+try:
+    import _testinternalcapi as internal
+except ImportError:
+    internal = None
+if internal is None or not hasattr(internal, "set_eval_frame_record"):
+    print(json.dumps({"skip": "this interpreter's test module has no frame-evaluation recorder"}))
+    raise SystemExit(0)
+import test_attention_scalar_check_exact_integers as t
+from triton_msl.backend import _launch_signature as sig, driver
+native = sig._binder_native
+check = driver._attention_unsigned_scalars_reason
+check(*t.launch())  # selects the gate
+selected = driver._ATTENTION_SCALAR_GATE is not None
+names = []
+arguments = t.launch()
+internal.set_eval_frame_record(names)
+try:
+    hooked = t._counted(native, check, *arguments)
+finally:
+    internal.set_eval_frame_default()
+print(json.dumps({
+    "selected": selected,
+    "hooked": hooked,
+    "statements ran": "_attention_scalar_statements" in names,
+    "afterwards": t._counted(native, check, *t.launch()),
+}))
+"""
+
+
 def test_the_gate_declines_under_a_frame_evaluation_hook(gate):
-    internal = pytest.importorskip("_testinternalcapi")
-    if not hasattr(internal, "set_eval_frame_record"):
-        pytest.skip("this interpreter's test module has no frame-evaluation recorder")
-    names = []
-    internal.set_eval_frame_record(names)
-    try:
-        answer, hits, misses = _counted(gate, driver._attention_unsigned_scalars_reason, *launch())
-    finally:
-        internal.set_eval_frame_default()
-    assert (answer, hits, misses) == (None, 0, 1)
-    assert "_attention_scalar_statements" in names
-    assert _counted(gate, driver._attention_unsigned_scalars_reason, *launch()) == (None, 1, 0)
+    # In a child: the recorder lives in a CPython test extension, and loading an extension
+    # changes the identity every later kernel in this process is cached under.
+    import json
+    import os
+    import subprocess
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = os.pathsep.join([here, *sys.path])
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", HOOKED], capture_output=True, text=True, env=environment, timeout=300
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    record = json.loads(done.stdout.strip().splitlines()[-1])
+    if "skip" in record:
+        pytest.skip(record["skip"])
+    assert record["selected"]
+    assert record["hooked"] == [None, 0, 1]
+    assert record["statements ran"]
+    assert record["afterwards"] == [None, 1, 0]
 
 
 def test_the_gate_declines_while_its_caller_is_monitored(gate):
