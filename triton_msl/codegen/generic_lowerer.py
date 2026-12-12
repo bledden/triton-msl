@@ -8884,7 +8884,7 @@ class GenericLowerer(
     def _fa_register_rescale(info):
         from triton_msl.codegen import _msl_templates
 
-        if info.get("is_mla") or not _msl_templates._FA_RESCALE_IN_REGISTERS:
+        if not _msl_templates._FA_RESCALE_IN_REGISTERS:
             return False
         from triton_msl.backend._fragment_product import fragment_product_is_cellwise
 
@@ -14566,6 +14566,7 @@ class GenericLowerer(
             # So no causal work-skip: the template visits every key block too (whole blocks, by
             # the launch bound above).
             source_causal_stop=False,
+            register_rescale=self._fa_register_rescale(info),
             **(_q_plan or {"scale": info["scale"]}),
         )
         self.effective_block_size = 256
@@ -16881,9 +16882,8 @@ class GenericLowerer(
                 v_head_dim=v_head_dim,
                 half_accumulate=half_accumulate,
                 fragment_lowering=selected,
-                # Not yet for the latent-attention source, whose wider value head gives each
-                # SIMD group two output tiles: measured slower there. And only where this
-                # process has seen the device multiply two fragments cell by cell.
+                # Only where this process has seen the device multiply two fragments cell by
+                # cell.
                 register_rescale=self._fa_register_rescale(info),
                 # P is float32 at the P @ V product unless the source narrows it, and then the
                 # maker narrows it there too, against the maximum of the source's own key block.

@@ -87,6 +87,25 @@ def test_where_it_does_not_apply_the_text_is_the_scratch_form(args):
     assert registers == scratch
 
 
+@pytest.mark.parametrize("dtype,width", [("fp16", (192, 128)), ("fp16", (128, 128)), ("fp32", (64, 128))])
+def test_with_two_output_tiles_the_value_stage_is_written_out_for_each(dtype, width):
+    """A loop variable indexing the accumulator keeps the array in memory (6 us slower a call on
+    the latent-attention shape than the scratch form); a literal index keeps it in registers."""
+    d, dv = width
+    registers, scratch = _forms(head_dim=d, v_head_dim=dv, out_dtype=dtype, **SOURCE_BLOCKS)
+    assert "TPG = 2u" in registers
+    for tile in (0, 1):
+        assert registers.count(f"{{ const uint t = {tile}u;") == 2  # the full-tile loop and the tail tile
+    stages = registers.split("{ const uint t = ")[1:]
+    assert len(stages) == 4 and all("coeff.thread_elements()" in stage for stage in stages)
+    # No rescale is left inside a loop over t, and the loops without one are as they were.
+    for loop in registers.split("for (uint t=0u;t<TPG;t++) {")[1:]:
+        assert "coeff.thread_elements()" not in loop.split("for (uint t=0u;t<TPG;t++) {")[0][:400]
+    assert registers.count("for (uint t=0u;t<TPG;t++) {") == scratch.count("for (uint t=0u;t<TPG;t++) {") - 2
+    one_tile, _ = _forms(head_dim=64, out_dtype=dtype, **SOURCE_BLOCKS)
+    assert "const uint t = " not in one_tile
+
+
 def test_the_maker_default_keeps_the_scratch_form():
     assert "thread_elements" not in maker(head_dim=64, out_dtype="fp32", **SOURCE_BLOCKS)
 

@@ -1980,6 +1980,30 @@ _FA_RESCALE_FRAGMENTS_TOGETHER = True
 _FA_RESCALE_IN_REGISTERS = True
 
 
+def _fa_unroll_output_tiles(text, tiles):
+    """Write out each ``for t`` loop that holds a register rescale, once for each output tile."""
+    head, out, at, found = "for (uint t=0u;t<TPG;t++) {", [], 0, 0
+    while True:
+        start = text.find(head, at)
+        if start < 0:
+            out.append(text[at:])
+            break
+        end, depth = start + len(head), 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            end += 1
+        body = text[start + len(head) : end - 1]
+        if "coeff.thread_elements()" in body:
+            found += 1
+            out.append(text[at:start] + "".join(f"{{ const uint t = {t}u;{body}}}\n        " for t in range(tiles)))
+        else:
+            out.append(text[at:end])
+        at = end
+    if found != 1:
+        raise ValueError("the value stage of a key tile was not found once")
+    return "".join(out)
+
+
 def make_flash_attention_kernel_simdgroup(
     head_dim=128,
     BLOCK_M=32,
@@ -2849,6 +2873,13 @@ def make_flash_attention_kernel_simdgroup(
         }
 
     block_full, block_tail = block("full"), block("tail")
+    if _register_rescale and TPG > 1:
+        # With several output tiles a group, the product's accumulator is o[row][t] for a loop
+        # variable t, and the compiler keeps the whole accumulator array in memory to take that
+        # element by reference: measured 6 us slower a call than the scratch form on the latent
+        # attention shape. Written out for each t the index is a literal, the fragments stay in
+        # registers and the same shape is 4 us faster than the scratch form.
+        block_full, block_tail = (_fa_unroll_output_tiles(text, TPG) for text in (block_full, block_tail))
     # Route-lowered biased kernels always set runtime_neg_inf: their source
     # recurrence distinguishes a nonfinite denominator from an empty row.  The
     # standalone biased maker predates that source contract and deliberately
