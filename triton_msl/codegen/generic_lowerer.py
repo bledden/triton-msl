@@ -8880,6 +8880,16 @@ class GenericLowerer(
         self._prescan_stores()
         return msl
 
+    @staticmethod
+    def _fa_register_rescale(info):
+        from triton_msl.codegen import _msl_templates
+
+        if info.get("is_mla") or not _msl_templates._FA_RESCALE_IN_REGISTERS:
+            return False
+        from triton_msl.backend._fragment_product import fragment_product_is_cellwise
+
+        return fragment_product_is_cellwise()
+
     def _detect_flash_attention(self, *, sequence_index=None, unresolved_subject=None):
         """Recognize a FlashAttention forward kernel and extract its params.
 
@@ -16872,8 +16882,9 @@ class GenericLowerer(
                 half_accumulate=half_accumulate,
                 fragment_lowering=selected,
                 # Not yet for the latent-attention source, whose wider value head gives each
-                # SIMD group two output tiles: measured slower there.
-                register_rescale=not info.get("is_mla"),
+                # SIMD group two output tiles: measured slower there. And only where this
+                # process has seen the device multiply two fragments cell by cell.
+                register_rescale=self._fa_register_rescale(info),
                 # P is float32 at the P @ V product unless the source narrows it, and then the
                 # maker narrows it there too, against the maximum of the source's own key block.
                 round_p=rounding.get("round_p"),

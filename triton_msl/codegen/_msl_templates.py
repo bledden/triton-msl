@@ -6536,6 +6536,12 @@ kernel void {kernel_name}(
 """
 
 
+def _fragment_product_is_cellwise():
+    from triton_msl.backend._fragment_product import fragment_product_is_cellwise
+
+    return fragment_product_is_cellwise()
+
+
 def make_varlen_flash_attention_mma(
     head_dim=64,
     causal=False,
@@ -6657,6 +6663,30 @@ def make_varlen_flash_attention_mma(
         if _wide_q
         else "simdgroup_load(qf, tg_Q + (sg*8u)*D + dt*8u, D);"
     )
+    # acc * alpha. In registers: each group writes its eight rows' alphas across the eight
+    # columns of its own scratch tile once a key tile, loads that as a float fragment (the
+    # accumulator fragments' own type, so both hold a matrix cell in the same thread's same
+    # element) and multiplies every accumulator fragment's thread elements by it. Otherwise
+    # each fragment takes a round trip through the scratch. The same float32 multiplication
+    # of every cell by its row's alpha either way.
+    if _FA_RESCALE_IN_REGISTERS and _fragment_product_is_cellwise():
+        _coeff_fill = (
+            f"for (uint e=lane; e<64u; e+=32u) {_rescale}[sg*64u+e] = tg_alpha[sg*8u+e/8u];\n"
+            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            f"        simdgroup_float8x8 coeff; simdgroup_load(coeff, {_rescale} + sg*64u, 8);"
+        )
+        _acc_rescale = "o_acc[et].thread_elements() *= coeff.thread_elements();"
+    else:
+        _coeff_fill = ""
+        _acc_rescale = (
+            f"simdgroup_store(o_acc[et], {_rescale} + sg*64u, 8);\n"
+            "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "            for (uint e=lane; e<64u; e+=32u)\n"
+            f"                {_rescale}[sg*64u+e] *= tg_alpha[sg*8u+e/8u];\n"
+            "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+            f"            simdgroup_load(o_acc[et], {_rescale} + sg*64u, 8);\n"
+            "            simdgroup_barrier(mem_flags::mem_threadgroup);"
+        )
     sig = ",\n".join(arg_decls)
     return f"""#include <metal_stdlib>
 using namespace metal;
@@ -6747,14 +6777,9 @@ kernel void {kernel_name}(
 
         // Scalar row rescale: no invented off-diagonal 0*Inf or 0*NaN.
         // Each group owns disjoint rescale scratch. Wide P stays in the score tile.
+        {_coeff_fill}
         for (uint et = 0u; et < D/8u; et++) {{
-            simdgroup_store(o_acc[et], {_rescale} + sg*64u, 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint e=lane; e<64u; e+=32u)
-                {_rescale}[sg*64u+e] *= tg_alpha[sg*8u+e/8u];
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_load(o_acc[et], {_rescale} + sg*64u, 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            {_acc_rescale}
             for (uint nt = 0u; nt < BN/8u; nt++) {{
                 {_p_frag}{SGT} {_p_names};
                 simdgroup_load(pf, {_p_tile} + (sg*8u)*BN + nt*8u, BN);

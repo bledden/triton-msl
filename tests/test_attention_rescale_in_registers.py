@@ -31,7 +31,16 @@ def _forms(**args):
     return maker(register_rescale=True, **args), maker(**args)
 
 
-def test_the_route_selects_it_and_the_switch_restores_the_scratch_form(monkeypatch):
+@pytest.fixture
+def cellwise(monkeypatch):
+    """The device's answer, given: these tests read shader text and need no device."""
+    from triton_msl.backend import _fragment_product
+
+    monkeypatch.setattr(_fragment_product, "_answer", True)
+    return _fragment_product
+
+
+def test_the_route_selects_it_and_the_switch_restores_the_scratch_form(monkeypatch, cellwise):
     registers = lower()
     monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
     scratch = lower()
@@ -78,8 +87,35 @@ def test_where_it_does_not_apply_the_text_is_the_scratch_form(args):
     assert registers == scratch
 
 
-def test_the_maker_default_and_the_latent_attention_route_keep_the_scratch_form():
+def test_the_maker_default_keeps_the_scratch_form():
     assert "thread_elements" not in maker(head_dim=64, out_dtype="fp32", **SOURCE_BLOCKS)
+
+
+def test_a_device_that_does_not_multiply_cell_by_cell_keeps_the_scratch_form(monkeypatch, cellwise):
+    registers = lower()
+    monkeypatch.setattr(cellwise, "_answer", False)
+    scratch = lower()
+    assert "thread_elements" in registers and "thread_elements" not in scratch
+    monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
+    assert lower() == scratch
+
+
+def test_the_device_check_answers_and_can_say_no(monkeypatch):
+    """On the device: the real kernel says yes; a coefficient loaded transposed, from the wrong
+    rows, or a kernel that does not compile, says no."""
+    _device()
+    from triton_msl.backend import _fragment_product as check
+
+    good = "simdgroup_load(coeff, tg_c + 64u, 8u);"
+    assert check._KERNEL.count(good) == 1 and check._probe() is True
+    for bad in (
+        check._KERNEL.replace(good, "simdgroup_load(coeff, tg_c + 64u, 8u, ulong2(0, 0), true);"),
+        check._KERNEL.replace(good, "simdgroup_load(coeff, tg_c + 56u, 8u);"),
+        check._KERNEL.replace("thread_elements", "thread_elements_gone"),
+    ):
+        monkeypatch.setattr(check, "_KERNEL", bad)
+        monkeypatch.setattr(check, "_answer", None)
+        assert check.fragment_product_is_cellwise() is False
 
 
 def _values(torch, dtype, n, d, dv):
@@ -147,3 +183,83 @@ def test_both_forms_write_the_same_bytes(dtype, variant, width, n):
             assert (host[1] == -17.0).all(), name
             written.append(host[0].numpy().tobytes())
         assert written[0] == written[1], name
+
+
+def _varlen_forms(torch, dtype, dim, causal, monkeypatch, tmp_path):
+    """The variable-length program's two shader texts, lowered from the TTGIR Triton compiled."""
+    import triton
+    from triton._C.libtriton import ir
+    from triton_msl.backend.compiler import MetalOptions
+    from triton_msl.codegen import mlir_walker
+    from triton_msl.codegen.generic_lowerer import GenericLowerer
+
+    import test_varlen_fa_routing as programs
+
+    # A JIT function of its own: the shared one holds every variant other tests compiled.
+    kernel = triton.jit((programs._varlen_causal_fwd if causal else programs._varlen_fwd).fn)
+    x = torch.zeros((32, 2, dim), dtype=dtype, device="mps")
+    cu = torch.tensor([0, 32], dtype=torch.int32, device="mps")
+    kernel[(1, 2)](x, x, x, torch.empty_like(x), cu, cu, *x.stride(), *x.stride(), *x.stride(), *x.stride(), 2, 32, 0.125, 32, 32, dim)
+    torch.mps.synchronize()
+    compiled = [k for cache in kernel.device_caches.values() for k in cache[0].values()]
+    assert len(compiled) == 1
+    ttgir = compiled[0].asm["ttgir"]
+
+    def lower():
+        ctx = ir.context()
+        ir.load_dialects(ctx)
+        path = tmp_path / "varlen.ttgir"
+        path.write_text(ttgir)
+        module = ir.parse_mlir_module(str(path), ctx)
+        options = MetalOptions()
+        lowerer = GenericLowerer(mlir_walker.walk_ttgir(module, options), options)
+        return lowerer.lower(), lowerer.graph.func_name
+
+    registers, name = lower()
+    monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
+    scratch, _ = lower()
+    return registers, scratch, name
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "fp16"])
+@pytest.mark.parametrize("dim", [8, 32, 64])
+@pytest.mark.parametrize("causal", [False, True])
+def test_variable_length_forms_write_the_same_bytes(dtype, dim, causal, monkeypatch, tmp_path):
+    import test_varlen_fa_routing as programs
+
+    torch = _device()
+    td = torch.float32 if dtype == "fp32" else torch.float16
+    registers, scratch, name = _varlen_forms(torch, td, dim, causal, monkeypatch, tmp_path)
+    assert "o_acc[et].thread_elements() *= coeff.thread_elements();" in registers
+    assert "thread_elements" not in scratch and registers != scratch
+    assert registers.count("threadgroup_barrier(") == scratch.count("threadgroup_barrier(")
+    libraries = [getattr(torch.mps.compile_shader(source), name) for source in (registers, scratch)]
+    # Triton folds an integer argument equal to 1 into the program and numbers the rest, so
+    # the shader declares one buffer for each argument that is left.
+    declared = len(re.findall(r"\[\[buffer\(\d+\)\]\]", registers))
+    assert declared == len(re.findall(r"\[\[buffer\(\d+\)\]\]", scratch))
+    cu_q = torch.tensor([0, 40, 75, 139], dtype=torch.int32, device="mps")
+    cu_k = torch.tensor([0, 70, 103, 120], dtype=torch.int32, device="mps")
+    for case, q, k, v in _values(torch, td, 139, dim, dim):
+        q, k, v = (x[0].transpose(0, 1).contiguous() for x in (q, k, v))  # [tokens, heads, dim]
+        k, v = k[:120].contiguous(), v[:120].contiguous()
+        q, k, v = (x.to("mps") for x in (q, k, v))
+        written = []
+        for launch in libraries:
+            pool = torch.full((140, 2, dim), -17.0, dtype=td, device="mps")
+            out = pool[:139]
+            out.fill_(-23.0)
+            source_args = [q, k, v, out, cu_q, cu_k, *q.stride(), *k.stride(), *v.stride(), *out.stride(), 2, 70]
+            kept = [a for a in source_args if not (type(a) is int and a == 1)]
+            assert len(kept) == declared
+            launch(*kept, threads=(3 * 128, 3 * 2, 1), group_size=(128, 1, 1))
+            torch.mps.synchronize()
+            host = pool.cpu()
+            assert (host[139] == -17.0).all(), case
+            written.append(host[:139])
+        assert written[0].numpy().tobytes() == written[1].numpy().tobytes(), case
+        if case == "ordinary":
+            # Every token of both heads belongs to a sequence, and the values are attention's.
+            want = programs._ref_varlen(q.cpu(), k.cpu(), v.cpu(), cu_q.cpu(), cu_k.cpu(), 2, dim, 0.125, causal=causal)
+            assert not (written[0] == -23.0).any()
+            torch.testing.assert_close(written[0].float(), want.float(), rtol=0, atol=2e-2 if dtype == "fp16" else 1e-4)

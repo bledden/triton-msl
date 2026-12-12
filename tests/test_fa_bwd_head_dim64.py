@@ -227,3 +227,12 @@ def test_bwd_b_head_dim64(Hc, Hh, N):
 def test_bwd_b_head_dim128_refuses():
     with pytest.raises(MetalNonRecoverableError):
         _bwd_b_launch(1, 1, 32, 128)
+
+
+@pytest.mark.parametrize("bj,bk,fits", [(32, 32, True), (64, 16, True), (64, 32, False), (128, 16, False)])
+def test_bwd_b_refuses_a_block_of_more_than_1024_threads(bj, bk, fits):
+    # One thread per (j, k) cell. At head 16 the 64 x 32 block fits the 32 KB budget, so it
+    # used to lower with 2,048 threads and fail at the launch instead of refusing here.
+    from triton_msl.codegen._msl_templates import _bwd_b_config
+
+    assert _bwd_b_config(16, bj, bk)[1] is fits
