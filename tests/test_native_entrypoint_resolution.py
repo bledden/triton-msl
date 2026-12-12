@@ -176,3 +176,15 @@ def test_excluded_names_keep_original_behavior(layout):
     (root / "bad.pyc").symlink_to("missing")
     (root / "bad.pyo").symlink_to("missing")
     assert fc._native_entrypoints({"python-stdlib": (root,), "python-executable": (executable,)}) == [executable]
+
+
+def test_executable_found_as_a_child_keeps_its_place_in_seed_order(tmp_path):
+    # The executable is also a root, so skipping it as a child would still
+    # seed it, but later: seed order is part of the graph and of the identity.
+    root = tmp_path / "package"
+    (root / "bin").mkdir(parents=True)
+    executable, later = root / "bin" / "Python", root / "later.so"
+    executable.write_bytes(_image())
+    later.write_bytes(_image())
+    roots = {"package": (root,), "python-executable": (executable,)}
+    assert fc._native_entrypoints(roots) == [executable, later]

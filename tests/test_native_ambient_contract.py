@@ -280,3 +280,49 @@ print('TORCHVISION_NATIVE_BOUND_IDENTITY_VERIFIED', triton_msl.__file__)
     result = subprocess.run([sys.executable, "-c", program, str(root)], text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "TORCHVISION_NATIVE_BOUND_IDENTITY_VERIFIED" in result.stdout
+
+
+def test_image_replaced_after_a_single_graph_pass_refuses(ambient, monkeypatch):
+    # With every loaded image inside the seed graph there is no second pass to
+    # compare reads, so the state recheck at order time is the only witness.
+    from triton_msl.backend import _native_dependencies as native
+
+    module, roots, _, first, _ = ambient
+    roots["python-executable"][0].write_bytes(image(dependency(str(first))))
+    original = native.dependency_graph
+    passes = []
+
+    def graph(*args, **kwargs):
+        result = original(*args, **kwargs)
+        passes.append(1)
+        first.write_bytes(image(payload=b"changed"))
+        return result
+
+    monkeypatch.setattr(native, "dependency_graph", graph)
+    with pytest.raises(RuntimeError, match="changed during"):
+        module._native_dependencies(roots)
+    assert passes == [1]
+    assert module._native_guard is None
+
+
+def test_image_read_through_a_different_open_file_refuses(ambient, monkeypatch):
+    # The path can name one file when it is examined and another when it is
+    # opened; the digest then belongs to a file the path states never described.
+    import os
+
+    module, roots, _, first, second = ambient
+    real = os.fstat
+    swapped = []
+
+    def fstat(fd):
+        status = real(fd)
+        if (status.st_dev, status.st_ino) == (first.stat().st_dev, first.stat().st_ino):
+            swapped.append(fd)
+            return second.stat()
+        return status
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    with pytest.raises(RuntimeError, match="changed during"):
+        module._native_dependencies(roots)
+    assert swapped
+    assert module._native_guard is None
