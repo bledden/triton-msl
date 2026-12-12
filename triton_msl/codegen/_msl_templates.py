@@ -4255,6 +4255,10 @@ def _bwd_b_config(head_dim, block_j, block_k):
     score/bias/db scratch already exceed 32 KB (e.g. head_dim>=128 at BLOCK_K=32) does
     NOT fit -> (False, False) -> refuse. stage_q True (head_dim<=32) -> byte-identical."""
     D, BJ, BK = head_dim, block_j, block_k
+    # One thread for each (j, k) cell, and Metal runs at most 1,024 in a threadgroup: a wider
+    # block has no lowering here (it reached the launch and failed there before this check).
+    if BJ * BK > 1024:
+        return False, False
     common = (3 * BJ * BK + 2 * BJ) * 4 + BK  # db_acc+tg_bias+tg_P + lse+delta + mask
     kv = 2 * BK * D * 4
     q = BJ * D * 4
@@ -4320,7 +4324,8 @@ def make_flash_attention_bwd_b_kernel(
     if not _fits:
         raise ValueError(
             f"bwd_b: head_dim={D} too large to fit dbias scratch within 32 KB "
-            f"(BLOCK_J={BJ}, BLOCK_K={BK}); the J-independent K/V staging exceeds the budget"
+            f"(BLOCK_J={BJ}, BLOCK_K={BK}); the J-independent K/V staging exceeds the budget, "
+            "or BLOCK_J * BLOCK_K exceeds 1,024 threads"
         )
     _LOGICAL = [
         "q_sh",

@@ -13453,7 +13453,8 @@ class GenericLowerer(
                 raise MetalNonRecoverableError(
                     f"Refusing to emit silently-wrong output: backward dbias head_dim={head_dim} "
                     f"(BLOCK_J={block_j}, BLOCK_K={block_k}) — the J-independent K/V threadgroup "
-                    f"staging exceeds 32 KB even with Q de-staged, so dbias has no correct lowering."
+                    f"staging exceeds 32 KB even with Q de-staged, or BLOCK_J * BLOCK_K exceeds "
+                    f"Metal's 1,024 threads in a threadgroup, so dbias has no correct lowering."
                 )
             msl = make_flash_attention_bwd_b_kernel(
                 head_dim,
