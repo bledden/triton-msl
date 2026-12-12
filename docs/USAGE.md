@@ -134,32 +134,36 @@ full contract is in
 
 ### Native libraries loaded after the first kernel
 
-The framework identity includes the ordered list of native libraries the process
-has loaded. An import that loads one after the first kernel changes that list.
-Standard-library modules do this too: `import sqlite3` loads `_sqlite3` and
-`libsqlite3`. The next kernel call then does three things:
+The framework identity includes the order in which the process loaded native
+libraries. Even a standard-library import such as `import sqlite3` can change
+that list. The next kernel call checks the new identity. Each guarded Triton
+JIT function clears its old device cache on its next call and looks up or
+compiles the kernel under the new identity. If you saved a compiled handle
+directly, the launcher refuses it when its identity is stale. Recreate the
+handle before using it again.
 
-- it computes the identity again;
-- it drops the kernels that function had compiled, so they are looked up or
-  compiled under the new identity;
-- it refuses, rather than runs, a compiled handle created before the load. Create
-  the handle again.
+To reduce pauses, import native dependencies before warming kernels. If a
+library imports dependencies lazily, warm the application path that loads them.
+An import that leaves the loaded library list unchanged avoids this particular
+invalidation.
 
-Results are unaffected. The cost is a pause on that one call:
+We measured a warmed 64-element addition immediately after importing `sqlite3`
+on one M4 Max with Torch loaded. Whole-call times include synchronization.
+Timing began after import. Each row covers six processes, three per wheel. We substituted
+the proposed inventory functions in memory on the hosted `c585c53` wheels on
+December 11, 2026.
 
-| Case | Identity | Whole call, one small kernel |
-|------|----------|------------------------------|
-| First time this import order is seen on the machine | 1.5–1.7 s | 1.6–1.7 s, kernel compiled again |
-| Later processes that import in the same order | about 0.15 s | about 0.15 s, kernel read from the cache |
+| Cache state after the import | Framework identity | Whole call |
+|---|---:|---:|
+| No matching record, kernel recompiled | 1.49–1.65 s | 1.55–1.71 s |
+| Matching record and cached kernel in a later process | 143–150 ms | 145–153 ms |
 
-Each row covers six processes, three on each wheel, on one M4 Max on December 11,
-2026 with the record in use, taken with a `sqlite3` import after a warmed kernel. With
-`TRITON_MSL_IDENTITY_RECORD=0` every process pays the first-time identity cost. A
-module that was already imported, or that loads no native library, costs nothing.
-
-To avoid the pause, import the modules your application will need before the first
-kernel call. Lazy imports inside libraries count, so warm the code path that
-triggers them, not only your own imports.
+The whole call includes the identity check. With `TRITON_MSL_IDENTITY_RECORD=0`,
+the backend computes the identity in full. A usable record depends on the
+selected installation, loaded library order and recorded file evidence.
+During a full inventory, the backend refuses a native image if the file
+opened for hashing and its path report inconsistent device, inode, size,
+modification time or change time.
 
 ## Quick Start
 
