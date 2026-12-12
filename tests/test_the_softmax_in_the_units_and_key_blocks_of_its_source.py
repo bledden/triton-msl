@@ -597,20 +597,14 @@ def _varlen_text(maker_name, out_dtype, **kw):
     return maker(head_dim=64, out_dtype=out_dtype, arg_decls=_ARGS, bindings=dict(_BINDINGS), scale=0.3, **kw)
 
 
-@pytest.mark.parametrize(
-    "maker_name,out_dtype,block,text",
-    [
-        (MAKERS[3], "fp32", 32, "(m_new == -INFINITY && ((kt + BN) % 32u) != 0u)"),
-        (MAKERS[3], "fp32", 64, "(m_new == -INFINITY && ((kt + BN) % 64u) != 0u)"),
-        (MAKERS[3], "fp16", 64, "(m_new == -INFINITY && ((kt + BN) % 64u) != 0u)"),
-    ],
-)
-def test_variable_length_text_ends_the_sources_block(maker_name, out_dtype, block, text):
-    plain = _varlen_text(maker_name, out_dtype)
-    told = _varlen_text(maker_name, out_dtype, source_block=block)
-    assert text not in plain and "m_new == -INFINITY" not in plain
-    assert told.count(text) == 2  # alpha and P
-    assert told.replace(f"({text} ? 1.0f : ", "(").replace(f"({text} ? 0.0f : ", "(") != plain
+@pytest.mark.parametrize("out_dtype", ["fp32", "fp16"])
+def test_the_matrix_shader_takes_its_sources_block_in_one_tile(out_dtype):
+    """Every element type stages 32 keys, the source's block, and takes one maximum over them
+    before any value is added. A float32 block walked 16 keys at a time added values against
+    the first half's maximum, and overflowed where a later key would have scaled them down."""
+    text = _varlen_text(MAKERS[3], out_dtype, source_block=32)
+    assert "BN = 32u" in text and "m_new == -INFINITY" not in text
+    assert text == _varlen_text(MAKERS[3], out_dtype)
 
 
 def test_the_one_key_shader_takes_its_sources_block_whole():
@@ -625,7 +619,7 @@ def test_the_one_key_shader_takes_its_sources_block_whole():
 
 
 @pytest.mark.parametrize(
-    "maker_name,out_dtype,block", [(MAKERS[3], "fp16", 32), (MAKERS[3], "fp32", 16), (MAKERS[2], "fp32", 1)]
+    "maker_name,out_dtype,block", [(MAKERS[3], "fp16", 32), (MAKERS[3], "fp32", 32), (MAKERS[2], "fp32", 1)]
 )
 def test_variable_length_text_at_the_sources_own_width_is_unchanged(maker_name, out_dtype, block):
     assert _varlen_text(maker_name, out_dtype, source_block=block) == _varlen_text(maker_name, out_dtype)
@@ -633,7 +627,20 @@ def test_variable_length_text_at_the_sources_own_width_is_unchanged(maker_name, 
 
 @pytest.mark.parametrize(
     "maker_name,out_dtype,block",
-    [(MAKERS[3], "fp16", 48), (MAKERS[3], "fp16", 16), (MAKERS[3], "fp16", 0), (MAKERS[2], "fp32", 0)],
+    [
+        (MAKERS[3], "fp16", 48),
+        (MAKERS[3], "fp16", 16),
+        (MAKERS[3], "fp16", 0),
+        (MAKERS[2], "fp32", 0),
+        # A block of several tiles (or of several single keys) would be taken in several
+        # updates, each against a partial maximum.
+        (MAKERS[3], "fp16", 64),
+        (MAKERS[3], "fp32", 64),
+        (MAKERS[3], "fp32", 16),
+        (MAKERS[2], "fp32", 2),
+        (MAKERS[2], "fp32", 16),
+        (MAKERS[2], "fp32", 64),
+    ],
 )
 def test_a_source_block_the_variable_length_tiles_cannot_end_is_an_error(maker_name, out_dtype, block):
     with pytest.raises(ValueError, match="source_block"):
@@ -641,7 +648,7 @@ def test_a_source_block_the_variable_length_tiles_cannot_end_is_an_error(maker_n
 
 
 @pytest.mark.parametrize(
-    "block,message", [(12, "multiple of 8"), (24, "multiple of 8"), (4, "multiple of 8"), (96, "whole number of tiles")]
+    "block,message", [(12, "multiple of 8"), (24, "multiple of 8"), (4, "multiple of 8"), (96, "wider than the tile"), (128, "wider than the tile")]
 )
 def test_a_source_block_the_simdgroup_tile_cannot_end_is_an_error(block, message):
     with pytest.raises(ValueError, match=message):
@@ -649,7 +656,7 @@ def test_a_source_block_the_simdgroup_tile_cannot_end_is_an_error(block, message
 
 
 @pytest.mark.parametrize(
-    "block,text", [(32, "(j % 4u) == 3u && m_new == -INFINITY) m_ended = true;"), (128, "% 128u) != 0u")]
+    "block,text", [(32, "(j % 4u) == 3u && m_new == -INFINITY) m_ended = true;")]
 )
 def test_simdgroup_text_for_a_block_width_alone(block, text):
     plain = templates.make_flash_attention_kernel_simdgroup(64, 32, 64)

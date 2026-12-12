@@ -240,7 +240,7 @@ def test_varlen_fp16_mma(D, causal):
 @pytest.mark.parametrize("D", [32, 64])
 @pytest.mark.parametrize("causal", [False, True])
 def test_varlen_fp32_mma(D, causal):
-    # fp32 routes to the MMA path too, but with TRUE float tiles (float8x8 MMA at BN=16) —
+    # fp32 routes to the MMA path too, but with TRUE float tiles (float8x8 MMA at BN=32) —
     # not the fp16-precision half tiles. The tight tolerance (5e-5) fails if fp32 ever
     # regresses to half-staged (fp16) accumulation. hd 32/64 (fp32 hd128 stays scalar).
     scale = 1.0 / math.sqrt(D)
@@ -766,3 +766,60 @@ def test_dense_fa_not_misrouted():
             ref[z, h] = torch.softmax(sc, -1) @ v[z, h].float()
     err = (o - ref).abs().max().item()
     assert err < 1e-3, f"dense FA misrouted/wrong: err {err:.2e}"
+
+
+@requires_mps
+@pytest.mark.parametrize("dim", [32, 64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("peak", [15, 16, 31, 32])
+def test_varlen_fp32_scales_values_with_the_entire_source_block(dim, causal, peak):
+    # The first two V rows would overflow when added unscaled. For any maximum
+    # within the first source block their weights are both exp(-8) instead.
+    # A maximum at 32 arrives too late to prevent the source overflow.
+    n, heads = 48, 2
+    q = torch.zeros((n, heads, dim), dtype=torch.float32)
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[:, :, 0] = 8.0
+    k[peak, :, 0] = 8.0
+    v[:2] = 3.0e38
+    q_dev, k_dev, v_dev = (x.to("mps") for x in (q, k, v))
+    cu = torch.tensor([0, n], dtype=torch.int32, device="mps")
+    pool = torch.full((n + 1, heads, dim), -17.0, dtype=torch.float32, device="mps")
+    out = pool[:n]
+    out.fill_(float("nan"))
+    kernel = _varlen_causal_fwd if causal else _varlen_fwd
+    kernel[(2, heads)](
+        q_dev,
+        k_dev,
+        v_dev,
+        out,
+        cu,
+        cu,
+        *q_dev.stride(),
+        *k_dev.stride(),
+        *v_dev.stride(),
+        *out.stride(),
+        heads,
+        n,
+        0.125,
+        32,
+        32,
+        dim,
+    )
+    torch.mps.synchronize()
+    got = pool.cpu()
+    assert (got[n] == -17.0).all()
+    for x, d in zip((q, k, v), (q_dev, k_dev, v_dev)):
+        assert torch.equal(x, d.cpu())
+    assert cu.cpu().tolist() == [0, n]
+    expected = torch.empty_like(v)
+    value = v[0, 0, 0].item()
+    for row in range(n):
+        count = row + 1 if causal else n
+        if count == 1:
+            expected[row] = value
+        elif peak >= min(32, count):
+            expected[row] = math.inf
+        else:
+            expected[row] = 2.0 * value / (math.exp(8.0) + count - 1)
+    torch.testing.assert_close(got[:n], expected, rtol=5e-5, atol=0)

@@ -2576,14 +2576,9 @@ def make_flash_attention_kernel_simdgroup(
     _src_block = next((b for b in (sentinel_kv_block, source_kv_block, source_block_ends) if type(b) is int), None)
     if _src_block is not None and _src_block != BLOCK_N:
         if _src_block > BLOCK_N:
-            if _src_block % BLOCK_N != 0:
-                raise ValueError("a wider source KV block must be a whole number of tiles")
-            _open = f"(((kv_start + BN) % {_src_block}u) != 0u)"
-            _m_store = (
-                f"if (m_new == -INFINITY && {_open}) {{ tg_m[r] = m_new; tg_alpha[r] = 1.0f; tg_l[r] = l_prev; }}\n"
-                f"                else {{ {_m_store} }}"
-            )
-            _p_expr = f"((mr == -INFINITY && {_open}) ? 0.0f : {_p_expr})"
+            # A block taken in several tiles adds values against a partial maximum, and can
+            # overflow before a later key of the same block scales them down.
+            raise ValueError("a source KV block wider than the tile cannot be replayed one tile at a time")
         else:
             if _src_block % 8 != 0 or BLOCK_N % _src_block != 0:
                 raise ValueError("a narrower source KV block must be a multiple of 8 that divides the tile")
@@ -6335,16 +6330,13 @@ def make_varlen_flash_attention(
     # is a different number. So a narrowing source gets its block in two passes.
     if round_p and source_block != BN:
         raise ValueError("a narrowed P needs the source's key block to be this template's tile")
-    # (Any other source_block is the route-free template alone; it keeps the one-key update.)
-    # This template takes one key at a time; the source takes ``source_block`` of them. A row
-    # that has seen no key above -inf is NaN in the source when its block ends, not before.
+    # The route-free template takes one key at a time (a source block of one key). A source
+    # that takes ``BN`` keys together gets its block in two passes below. No other width: a
+    # block taken in several updates adds values against a partial maximum, and can overflow
+    # before a later key of the same block scales them down.
     _alpha, _p = "exp2((m_i - m_new) * inv_ln2)", "exp2((s - m_new) * inv_ln2)"
-    if source_block is not None:
-        if type(source_block) is not int or source_block < 1:
-            raise ValueError("source_block must be a positive key count")
-        if source_block > 1:
-            _open = f"(m_new == -INFINITY && ((krow + 1u) % {source_block}u) != 0u)"
-            _alpha, _p = f"({_open} ? 1.0f : {_alpha})", f"({_open} ? 0.0f : {_p})"
+    if source_block is not None and (type(source_block) is not int or source_block not in (1, BN)):
+        raise ValueError(f"source_block must be one key or this template's {BN}-key tile")
     # The detector BAKES the kernel's own constant Q-scale (refuses if absent); default to
     # the canonical 1/sqrt(head_dim) only for the route-free template smoke test.
     scale = float(D) ** -0.5 if scale is None else float(scale)
@@ -6529,33 +6521,31 @@ def make_varlen_flash_attention_mma(
     global strides work (the MMA reads the contiguous tg tiles). Measured on a ragged fp16
     batch: D=64 0.45ms (~7.6x the scalar template, ~4x pad+SDPA); D=128 1.37ms (1.4x pad+SDPA).
     DTYPES: fp16/bf16 stage 2-byte tiles (BN=32, head_dim<=128); fp32 stages TRUE float
-    tiles (float8x8 MMA, BN=16, head_dim<=~112). Accumulation is fp32 in every case
+    tiles (float8x8 MMA, BN=32, head_dim<=64). Accumulation is fp32 in every case
     (simdgroup_float8x8 S/o_acc). Ineligible dims fall to the scalar template. Same buffer
     ABI / bindings as make_varlen_flash_attention; 128 threads/tg.
     """
     if arg_decls is None or bindings is None:
         raise ValueError("make_varlen_flash_attention_mma is route-only (needs arg_decls/bindings)")
     # Staged-tile type + kv-block width. fp16/bf16 use 2-byte tiles (BN=32); fp32 uses TRUE
-    # float tiles (float8x8 MMA) at BN=16 so the doubled tile bytes still fit the 32KB tg
+    # float tiles (float8x8 MMA) at BN=32, reusing the scores for P to meet the 32KB tg
     # budget. All accumulate in fp32, including the elementwise rescale.
     if out_dtype in ("fp16", "f16"):
         TILE, SGT, TB, BN = "half", "simdgroup_half8x8", 2, 32
     elif out_dtype in ("bf16", "bfloat16"):
         TILE, SGT, TB, BN = "bfloat", "simdgroup_bfloat8x8", 2, 32
     elif out_dtype in ("fp32", "f32"):
-        TILE, SGT, TB, BN = "float", "simdgroup_float8x8", 4, 16
+        TILE, SGT, TB, BN = "float", "simdgroup_float8x8", 4, 32
     else:
         raise ValueError(f"varlen MMA FA dtype must be fp16/bf16/fp32 (got {out_dtype!r})")
     D, BM, NT = head_dim, 32, 128
     NG = NT // 32
-    # A source block of several of these tiles ends where its last tile does: a row that has
-    # seen no key above -inf carries on until then (see make_varlen_flash_attention).
+    # One update for each source key block, so the source's block is this maker's tile: a
+    # block taken in several updates adds values against a partial maximum, and can overflow
+    # before a later key of the same block scales them down.
     _alpha, _p = "exp(m_old - m_new)", "exp(tg_S[r*BN+j]-m_new)"
-    if source_block is not None and source_block != BN:
-        if type(source_block) is not int or source_block < 1 or source_block % BN != 0:
-            raise ValueError("source_block must be a whole number of this maker's key tiles")
-        _open = f"(m_new == -INFINITY && ((kt + BN) % {source_block}u) != 0u)"
-        _alpha, _p = f"({_open} ? 1.0f : {_alpha})", f"({_open} ? 0.0f : {_p})"
+    if source_block is not None and (type(source_block) is not int or source_block != BN):
+        raise ValueError(f"source_block must be this maker's {BN}-key tile")
     if D % 8 != 0:
         raise ValueError(f"varlen MMA FA needs head_dim %% 8 == 0 (got {D})")
     # register-O budget (no tg_O): tg_Q + tg_K + tg_V + tg_P (TB bytes each) + tg_S (float,
@@ -6567,7 +6557,7 @@ def make_varlen_flash_attention_mma(
     # A source that narrows P to the tensor type itself (round_p) keeps the narrow tile.
     if round_p not in (None, "half", "bfloat") or (round_p is not None and round_p != TILE):
         raise ValueError("round_p must be None or this maker's 16-bit tile type")
-    _wide_p = TB == 2 and round_p is None
+    _wide_p = round_p is None
     _p_decl = f"threadgroup float tg_R[{NG} * 64];" if _wide_p else f"threadgroup {TILE} tg_P[BM*BN];"
     _p_tile, _p_cast, _p_frag = ("tg_S", "", "simdgroup_float8x8 pf; ") if _wide_p else ("tg_P", TILE, "")
     _rescale = "tg_R" if _wide_p else "tg_S"
@@ -6716,7 +6706,7 @@ kernel void {kernel_name}(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Scalar row rescale: no invented off-diagonal 0*Inf or 0*NaN.
-        // tg_S is dead after softmax; each group owns a disjoint 64-cell tile.
+        // Each group owns disjoint rescale scratch. Wide P stays in the score tile.
         for (uint et = 0u; et < D/8u; et++) {{
             simdgroup_store(o_acc[et], {_rescale} + sg*64u, 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);

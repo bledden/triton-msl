@@ -8786,18 +8786,15 @@ class GenericLowerer(
             "wide_q": any(a.index == roles["cuq"] and a.elem_type == "i64" for a in args),
             "wide_k": any(a.index == roles["cuk"] and a.elem_type == "i64" for a in args),
         }
-        # FAST PATH: the register-O simdgroup-MMA varlen kernel (~7.6x the scalar one-thread-
-        # per-row template at D=64, ~4x pad+SDPA; ~1.4x pad+SDPA at D=128) when eligible —
-        # fp16/bf16 (2-byte tiles, BN=32, hd<=128) or fp32 (TRUE float tiles, BN=16,
-        # hd<=~112), head_dim %% 8 == 0, tiles within the 32KB tg budget. Q/K/V stage into
-        # threadgroup memory before the MMA so ANY global strides work; O stays register-
-        # resident (diag-MMA rescale). Ineligible dims fall to the scalar template.
+        # The source normalizes 32 keys together. Splitting them can overflow the
+        # value dot before a later key in that same source block sets the maximum.
+        # For fp32, P replaces the dead scores, plus four 8x8 rescale tiles.
+        # Keep the previous conservative 16-bit estimate for now.
         D = info["head_dim"]
-        # register-O MMA tg budget, matching make_varlen_flash_attention_mma: fp16/bf16 use
-        # 2-byte tiles at BN=32; fp32 uses true float tiles at BN=16 (so the doubled bytes
-        # still fit 32KB). tg = BM*D*TB + BN*D*TB*2 + BM*BN*TB + BM*BN*4 + BM*4*2 + 4*64*4.
-        _tb, _bn = (4, 16) if info["out_dtype"] == "f32" else (2, 32)
-        _mma_tg_bytes = 32 * D * _tb + _bn * D * _tb * 2 + 32 * _bn * _tb + 32 * _bn * 4 + 32 * 4 * 2 + 4 * 64 * 4
+        if info["out_dtype"] == "f32":
+            _mma_tg_bytes = 3 * 32 * D * 4 + 32 * 32 * 4 + 4 * 64 * 4 + 32 * 4 * 3
+        else:
+            _mma_tg_bytes = 3 * 32 * D * 2 + 32 * 32 * 2 + 32 * 32 * 4 + 32 * 4 * 2 + 4 * 64 * 4
         mma_eligible = info["out_dtype"] in ("f16", "bf16", "f32") and D % 8 == 0 and _mma_tg_bytes <= 32768
         # The Q product where the source forms it. The MMA maker stages Q in tiles of the
         # tensors' type: a float32 product of bfloat16 values does not fit one, and a float32
