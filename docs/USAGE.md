@@ -132,6 +132,35 @@ If your setup can change in these ways, set `TRITON_MSL_IDENTITY_RECORD=0`. The
 full contract is in
 [`docs/CACHE_CONTRACTS.md`](https://github.com/bledden/triton-msl/blob/main/docs/CACHE_CONTRACTS.md).
 
+### Native libraries loaded after the first kernel
+
+The framework identity includes the ordered list of native libraries the process
+has loaded. An import that loads one after the first kernel changes that list.
+Standard-library modules do this too: `import sqlite3` loads `_sqlite3` and
+`libsqlite3`. The next kernel call then does three things:
+
+- it computes the identity again;
+- it drops the kernels that function had compiled, so they are looked up or
+  compiled under the new identity;
+- it refuses, rather than runs, a compiled handle created before the load. Create
+  the handle again.
+
+Results are unaffected. The cost is a pause on that one call:
+
+| Case | Identity | Whole call, one small kernel |
+|------|----------|------------------------------|
+| First time this import order is seen on the machine | about 1.7 s | 3.2 s, kernel compiled again |
+| Later processes that import in the same order | about 0.17 s | 0.19 s, kernel read from the cache |
+
+These are single observations on one M4 Max on December 11, 2026 with the record in
+use, taken with a `sqlite3` import after a warmed kernel. With
+`TRITON_MSL_IDENTITY_RECORD=0` every process pays the first-time identity cost. A
+module that was already imported, or that loads no native library, costs nothing.
+
+To avoid the pause, import the modules your application will need before the first
+kernel call. Lazy imports inside libraries count, so warm the code path that
+triggers them, not only your own imports.
+
 ## Quick Start
 
 ### @triton.jit
