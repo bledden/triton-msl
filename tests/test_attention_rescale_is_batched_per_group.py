@@ -41,6 +41,9 @@ ROW_LOOP = r"for \(uint rb=0u;rb<4u;rb\+\+\) \{(.*?)\n            \}"
 
 
 def _emissions(monkeypatch):
+    # The route now asks for the register form (test_attention_rescale_in_registers.py); these
+    # tests are about the two scratch forms it replaces and falls back to.
+    monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
     together = lower()
     monkeypatch.setattr(_msl_templates, "_FA_RESCALE_FRAGMENTS_TOGETHER", False)
     apart = lower()

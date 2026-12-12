@@ -1975,6 +1975,9 @@ def _lse_store(value, elem):
 # the SIMD group's scratch where that scratch fits (see the rescale below). False keeps one round
 # trip per fragment, the text emitted before; tests compare the bytes the two forms write.
 _FA_RESCALE_FRAGMENTS_TOGETHER = True
+# A route that asks for it multiplies each accumulator fragment by its rows' alphas in
+# registers (see ``register_rescale`` on the maker). False restores the scratch round trip.
+_FA_RESCALE_IN_REGISTERS = True
 
 
 def make_flash_attention_kernel_simdgroup(
@@ -2010,6 +2013,7 @@ def make_flash_attention_kernel_simdgroup(
     fragment_lowering="off",
     sentinel_kv_block=None,
     source_block_ends=None,
+    register_rescale=False,
     post_scale=None,
 ):
     """simdgroup_matrix FlashAttention-2 (fp32/fp16, causal/non-causal, head_dim=128).
@@ -2203,8 +2207,25 @@ def make_flash_attention_kernel_simdgroup(
         _tg_bytes += BM * BN * 2
     # A float32 accumulator's four fragments are rescaled together when each SIMD group can own
     # 4 * 64 scratch cells instead of 64. Where that does not fit, one fragment at a time.
+    # ``acc * alpha`` without a round trip through scratch. Once the softmax partials have
+    # been read for the last time in a tile, tg_pmax (and tg_psum, for a tile of two source
+    # key blocks) holds each row's alpha in all eight of its columns. A fragment loaded from
+    # there has the accumulator fragment's own type, so the two hold a matrix cell in the same
+    # thread's same element whatever that mapping is, and multiplying their thread elements
+    # multiplies every accumulator cell by its row's alpha: the same float32 product as the
+    # scratch path, with no diagonal MMA and no lane formula.
+    _register_rescale = (
+        bool(register_rescale)
+        and _FA_RESCALE_IN_REGISTERS
+        and fragment_lowering == "off"
+        and acc_buf == "float"
+        and _n_sub in (1, 2)
+        and BM == 32
+        and NT == BM * 8
+    )
     _rescale_together = (
         _FA_RESCALE_FRAGMENTS_TOGETHER
+        and not _register_rescale
         and elem != "half"
         and not half_accumulate
         and fragment_lowering == "off"
@@ -2464,6 +2485,20 @@ def make_flash_attention_kernel_simdgroup(
                 _expanded,
             )
             + "\n            simdgroup_barrier(mem_flags::mem_threadgroup);"
+        )
+
+    if _register_rescale:
+        # Every thread writes one cell: 256 threads, 32 rows of eight columns. The barrier
+        # that opens this passage ends the last read of the partials; the one that closes
+        # the softmax section publishes the coefficients to the fragment loads.
+        _nonfinite_sanitize += "".join(
+            f"\n            {{ float a = tg_alpha[pr*{_n_sub}u + {_b}u]; {_arr}[lid] = isfinite(a) ? a : 0.0f; }}"
+            for _b, _arr in zip(range(_n_sub), ("tg_pmax", "tg_psum"))
+        )
+        _alpha_rescale = "// acc * alpha in registers: each row's alpha fills its eight columns.\n" + "".join(
+            f"            {{ simdgroup_float8x8 coeff; simdgroup_load(coeff, @COEFF@ + {_rb * 64}u, 8u);"
+            f" o[{_rb}][t].thread_elements() *= coeff.thread_elements(); }}\n"
+            for _rb in range(4)
         )
 
     _before_fragments = _after_fragments = ""
@@ -2735,7 +2770,7 @@ def make_flash_attention_kernel_simdgroup(
             "                simdgroup_load(pf, %(PSRC)s + 16u*BN + kk, BN); simdgroup_multiply_accumulate(o[2][t], pf, vf, o[2][t]);\n"
             "                simdgroup_load(pf, %(PSRC)s + 24u*BN + kk, BN); simdgroup_multiply_accumulate(o[3][t], pf, vf, o[3][t]);\n"
             "            }"
-        ) % {"ALPHA_RESCALE": _alpha_rescale, "VLOAD": vload, "PSRC": p_src}
+        ) % {"ALPHA_RESCALE": _alpha_rescale.replace("@COEFF@", "tg_pmax"), "VLOAD": vload, "PSRC": p_src}
         _pv_stage = _fused_pv
         if _n_sub > 1:
             import re as _re
@@ -2746,7 +2781,7 @@ def make_flash_attention_kernel_simdgroup(
                     f"            // source key block {_b} of this tile: acc * alpha, then its value product\n            "
                     + _re.sub(
                         r"tg_alpha\[([^\]]+)\]", lambda m: f"tg_alpha[({m.group(1)})*{_n_sub}u + {_b}u]", _alpha_rescale
-                    )
+                    ).replace("@COEFF@", ("tg_pmax", "tg_psum")[_b % 2])
                     + "\n"
                     + (vload + "\n" if _b == 0 else "")
                     + f"            for (uint kk={_b * _span}u;kk<{(_b + 1) * _span}u;kk+=8u) {{\n"

@@ -16870,6 +16870,9 @@ class GenericLowerer(
                 v_head_dim=v_head_dim,
                 half_accumulate=half_accumulate,
                 fragment_lowering=selected,
+                # Not yet for the latent-attention source, whose wider value head gives each
+                # SIMD group two output tiles: measured slower there.
+                register_rescale=not info.get("is_mla"),
                 # P is float32 at the P @ V product unless the source narrows it, and then the
                 # maker narrows it there too, against the maximum of the source's own key block.
                 round_p=rounding.get("round_p"),

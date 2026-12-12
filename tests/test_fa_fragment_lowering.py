@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from triton._C.libtriton import ir
 from triton_msl.backend.compiler import MetalOptions
-from triton_msl.codegen import mlir_walker, msl_emitter
+from triton_msl.codegen import _msl_templates, mlir_walker, msl_emitter
 from triton_msl.codegen.generic_lowerer import GenericLowerer
 from triton_msl.codegen._fa_fragments import MODES, row_loop
 from triton_msl.codegen._msl_templates import make_flash_attention_kernel_simdgroup as maker
@@ -45,7 +45,11 @@ def test_unknown_or_coerced_options_refuse(bad):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_real_lowerer_and_emitter_preserve_reviewed_sources(mode):
+def test_real_lowerer_and_emitter_preserve_reviewed_sources(mode, monkeypatch):
+    # The reviewed "off" source is the scratch rescale. The route now selects the register
+    # rescale in its place (test_attention_rescale_in_registers.py proves the bytes equal);
+    # the switch restores the reviewed text, and no experimental mode uses the register form.
+    monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
     source, metadata, low = lower(mode)
     if mode in ARMS:
         assert source == (FIXTURES / (ARMS[mode] + ".metal")).read_text()
