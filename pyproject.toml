@@ -91,6 +91,10 @@ include = ["triton_msl*"]
                         "_binder_native*.so", "_binder_native*.dylib"]
 
 [tool.pytest.ini_options]
+# Test modules import their sibling helper modules by bare name. Without this
+# entry that works only after an earlier-collected file has added the directory
+# itself, so a selection of one such file failed at collection.
+pythonpath = ["tests"]
 markers = [
     "performance_sentinel: hardware throughput floor; run separately from randomized correctness",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
