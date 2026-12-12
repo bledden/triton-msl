@@ -278,6 +278,8 @@ def test_both_valid_address_contract_tags_reach_their_proofs(monkeypatch):
         launcher = driver.MetalLauncher.__new__(driver.MetalLauncher)
         launcher._execution_contract = "checked"
         launcher._packed_contract = _launch_contract.validate_launch_metadata(metadata)
+        # As the constructor does: a matmul storage plan is packed as text and read once here.
+        launcher._static_plan = _launch_contract.produced_static_plan(metadata)
         launcher._binding_plan = None
         launcher.arg_names, launcher.signature = [], {}
         monkeypatch.setattr(_cache_contract, "validate_execution_contract", lambda value: value)

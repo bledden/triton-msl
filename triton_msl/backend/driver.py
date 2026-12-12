@@ -1275,6 +1275,9 @@ class MetalLauncher:
         from triton_msl.backend._launch_contract import validate_launch_products
 
         self._packed_contract, _argument_abi = validate_launch_products(metadata)
+        from triton_msl.backend._launch_contract import produced_static_plan
+
+        self._static_plan = produced_static_plan(metadata)
         from ._argument_abi import capture_host_layout
 
         self._host_packed_layout, self._host_packed_binary_sha = capture_host_layout(_argument_abi)
@@ -1398,7 +1401,8 @@ class MetalLauncher:
         from triton_msl.backend._launch_contract import restore_static_plan, validate_packed_launch
 
         kernel_metadata = restore_static_plan(
-            validate_packed_launch(kernel_metadata, getattr(self, "_packed_contract", None))
+            validate_packed_launch(kernel_metadata, getattr(self, "_packed_contract", None)),
+            getattr(self, "_static_plan", None),
         )
         from triton_msl.backend._launch_signature import bind_arguments, bind_arguments_with_plan
 

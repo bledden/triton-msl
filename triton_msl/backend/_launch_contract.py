@@ -205,18 +205,40 @@ def _static_plan(wire):
     return _freeze_plan(decoded)
 
 
-def restore_static_plan(snapshot):
-    """A validated snapshot with a text storage plan replaced by its tuples.
+def produced_static_plan(metadata):
+    """The tuples of the plan this producer record packs as text, or None.
 
-    ``snapshot`` is what validate_packed_launch returned on this launch, so the text is
-    the expected encoding's own. The tuples are immutable and shared between launches.
+    Called once, when the launcher is constructed, on the record validate_launch_products
+    accepted. Only a plan this module turned into text is read back from text: a string a
+    record already holds in the slot is no plan, stays a string in the snapshot and meets
+    the launcher's refusal for a malformed slot where it always did.
     """
-    wire = snapshot[_STATIC_PLAN_FIELD]
-    if type(wire) is not str:
+    if isinstance(metadata, dict):
+        values = metadata
+    elif hasattr(metadata, "__dict__"):
+        values = vars(metadata)
+    elif hasattr(metadata, "_asdict"):
+        values = metadata._asdict()
+    else:
+        _refuse("unrecognized metadata container")
+    plan = values.get(FIELDS[_STATIC_PLAN_FIELD])
+    wire = _static_plan_slot(plan)
+    if wire is plan:
+        return None
+    return _static_plan(wire)
+
+
+def restore_static_plan(snapshot, plan):
+    """A validated snapshot with its text storage plan replaced by the plan.
+
+    ``snapshot`` is what validate_packed_launch returned on this launch and ``plan`` what
+    produced_static_plan returned at construction, so the text in the slot is the encoding
+    those tuples were read from. The slot gets a list of its own on every launch, as it had
+    when the plan was carried as lists; what the list holds is immutable.
+    """
+    if plan is None or type(snapshot[_STATIC_PLAN_FIELD]) is not str:
         return snapshot
-    if not wire.startswith(_STATIC_PLAN_PREFIX):
-        _refuse("unrecognized storage plan text")
-    return snapshot[:_STATIC_PLAN_FIELD] + (_static_plan(wire),) + snapshot[_STATIC_PLAN_FIELD + 1 :]
+    return snapshot[:_STATIC_PLAN_FIELD] + (list(plan),) + snapshot[_STATIC_PLAN_FIELD + 1 :]
 
 
 def validate_packed_launch(packed, expected):
