@@ -149,11 +149,11 @@ Results are unaffected. The cost is a pause on that one call:
 
 | Case | Identity | Whole call, one small kernel |
 |------|----------|------------------------------|
-| First time this import order is seen on the machine | about 1.7 s | 3.2 s, kernel compiled again |
-| Later processes that import in the same order | about 0.17 s | 0.19 s, kernel read from the cache |
+| First time this import order is seen on the machine | 1.5–1.7 s | 1.6–1.7 s, kernel compiled again |
+| Later processes that import in the same order | about 0.15 s | about 0.15 s, kernel read from the cache |
 
-These are single observations on one M4 Max on December 11, 2026 with the record in
-use, taken with a `sqlite3` import after a warmed kernel. With
+Each row covers six processes, three on each wheel, on one M4 Max on December 11,
+2026 with the record in use, taken with a `sqlite3` import after a warmed kernel. With
 `TRITON_MSL_IDENTITY_RECORD=0` every process pays the first-time identity cost. A
 module that was already imported, or that loads no native library, costs nothing.
 
