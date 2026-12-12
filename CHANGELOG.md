@@ -627,6 +627,22 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   reached the Metal compiler and failed there. A Q of another float type that
   the template casts still runs.
 
+- Take the variable-length source's 32-key block in one update on float32. The
+  source takes one maximum over each block of 32 keys before it forms the
+  probabilities and adds their value product. The float32 matrix shader staged
+  16 keys at a time and ran that update twice per block, so the first half's
+  values were added against the first half's maximum. With the block's maximum
+  among its last 16 keys and values near the float32 limit before it, the
+  partial sum overflowed to infinity where the source is finite. 0.3.0 does the
+  same. The float32 tile is now 32 keys (head dimension up to 64; 128 keeps the
+  one-key shader, which already took the block whole). The variable-length and
+  dense matrix makers also refuse a source block wider than their tile instead
+  of walking it in several updates; no route reached that form.
+- Refuse, at compile time, a bias-gradient kernel whose block is more than
+  1,024 query-key cells (for example 64 by 32). The shader runs one thread per
+  cell and Metal runs at most 1,024 in a threadgroup. At head dimension 16 such
+  a block passed the memory check, compiled and then failed at its first launch.
+
 ### Outputs that share memory with an input
 
 - Refuse an attention launch whose output shares memory with another tensor
@@ -1255,6 +1271,18 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
 - Carry forward the pure-Python environment-snapshot and tensor-classification
   changes.
 
+- The unchanged upstream TriFast query-gradient and bias-gradient kernels
+  (`_bwd_q`, `_bwd_b`) compile and run through plain Triton JIT. Upstream passes
+  its pair mask as `torch.bool`; the kernels carry the bool pointer around the
+  key loop and cast it to bytes at the load, which the backward recognizer could
+  not follow, so only a fork that rebuilt the pointers compiled. A mask byte
+  other than zero masks its key, as in the source. Checked on an M4 Max against a
+  float64 autograd reference over sequence lengths 17 to 100, head dimensions 16,
+  32 and 64, upstream's ten block configurations of each kernel, and transposed,
+  strided and offset masks. Still refused: the upstream forward kernel, a
+  sequence length of 1, and block configurations beyond 1,024 threads or the
+  32 KB threadgroup memory.
+
 ### Performance
 
 - An October 18 comparison of an October 11 installed development build against
@@ -1295,6 +1323,22 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   `TRITON_MSL_LAUNCH_MEMO_VERIFY=1` runs the check on every remembered launch and
   raises on a disagreement, `TRITON_MSL_LAUNCH_MEMO_DIAG=1` counts hits, misses,
   bypasses and evictions (docs/USAGE.md, Tuning flags).
+
+- The dense, variable-length and latent (MLA) attention shaders multiply their
+  float32 accumulator by each row's rescale factor in registers instead of
+  storing it to scratch, scaling and loading it back. The output bytes are the
+  same. The backend first checks, once per process, that the device multiplies
+  two matrix fragments cell by cell, and keeps the earlier shader if it does not.
+  Measured on an M4 Max from the source tree, both shaders in one process,
+  synchronized calls: about 9 µs less per call for a 512-token dense attention
+  (about 277 to 268 µs), 5 µs for the two-sequence variable-length case and 2 to
+  4 µs for the latent case. Not yet measured on installed wheels or against
+  0.3.0.
+- A matmul launch proves its storage plan unchanged with one string comparison.
+  The plan (which arguments hold the extents and strides) was carried as nested
+  lists that every launch walked and copied. Measured the same way on a
+  256 by 256 float32 matmul: about 9 µs less per call in the pure wheel's code
+  path and 4 µs in the native one.
 
 ### Validation
 
