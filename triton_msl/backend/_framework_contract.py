@@ -189,7 +189,7 @@ def _native_dependencies(roots, observer=None):
         # Binding loaded order prevents different provider/interposition orders
         # from accidentally sharing a persistent product key. Paths remain a
         # live guard, not persistent relocation identity; contents are hashed.
-        if path != next(expected_paths) or path not in images or _file_state(path.stat()) != images[path][0]:
+        if path != next(expected_paths, None) or path not in images or _file_state(path.stat()) != images[path][0]:
             raise RuntimeError(f"native image changed during content inventory: {path}")
         order.append(("native", images[path][1]))
     guard = _LoadedNativeGuard(providers)

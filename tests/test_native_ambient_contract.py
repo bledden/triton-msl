@@ -326,3 +326,50 @@ def test_image_read_through_a_different_open_file_refuses(ambient, monkeypatch):
         module._native_dependencies(roots)
     assert swapped
     assert module._native_guard is None
+
+
+def test_unloaded_provider_changed_between_graph_passes_refuses(ambient, monkeypatch):
+    # A provider that is in the graph but not loaded has no order-time recheck;
+    # only the comparison of the two passes' reads can see it change.
+    from triton_msl.backend import _native_dependencies as native
+
+    module, roots, _, _, second = ambient
+    roots["python-executable"][0].write_bytes(image(dependency(str(second))))
+    original = native.dependency_graph
+    passes = []
+
+    def graph(*args, **kwargs):
+        if passes:
+            second.write_bytes(image(payload=b"changed"))
+        passes.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(native, "dependency_graph", graph)
+    with pytest.raises(RuntimeError, match="changed during"):
+        module._native_dependencies(roots)
+    assert passes == [1, 1]
+
+
+def test_same_state_with_different_bytes_between_graph_passes_refuses(ambient, monkeypatch):
+    # A write through a held mapping can change bytes and leave every stat
+    # field alone, so the passes must agree on the digest and not only on state.
+    from triton_msl.backend import _native_dependencies as native
+
+    module, roots, _, first, _ = ambient
+    original = native._read_image
+    reads = []
+
+    def read(path, cpu_type, *, digest, digest_observer=None):
+        reads.append(path)
+        if path == first.resolve() and reads.count(path) == 2:
+            observe = digest_observer
+
+            def digest_observer(path, fd, before, opened, after, value):
+                observe(path, fd, before, opened, after, "0" * 64)
+
+        return original(path, cpu_type, digest=digest, digest_observer=digest_observer)
+
+    monkeypatch.setattr(native, "_read_image", read)
+    with pytest.raises(RuntimeError, match="changed during"):
+        module._native_dependencies(roots)
+    assert reads.count(first.resolve()) == 2
