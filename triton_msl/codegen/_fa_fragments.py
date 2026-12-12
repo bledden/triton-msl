@@ -66,7 +66,14 @@ def scope_reason(
         or any(type(v) not in (int, float) or float(v).hex() != "0x0.0p+0" for v in initial_values)
     ):
         return "source-initial-values"
-    return None
+    # Everything above admits one layout: a 32-key source block in the 64-key tile, two of
+    # the source's softmax updates per tile. Every composition here keeps one fused update
+    # per tile, which weighs a key of the first block by exp(s - tile maximum) where the
+    # source forms exp(s - block maximum) * exp(block maximum - tile maximum): a weight
+    # the source keeps above zero can underflow, and an infinite value it leaves infinite
+    # comes out NaN (seen on a device). Until a composition replays each block's own
+    # update, no source is in scope and the default lowering is selected.
+    return "source-blocks"
 
 
 def row_loop(body, expanded, *, single=False):

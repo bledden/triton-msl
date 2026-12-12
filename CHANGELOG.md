@@ -957,7 +957,17 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   dimensions 32 and 64 computes. And a dense kernel written with 32-key blocks now
   makes two updates per 64-key tile: see Performance. The opt-in
   `TRITON_MSL_FA_HALF_ACCUM=1` accumulators and the experimental
-  `experimental_fa_fragment_lowering` modes keep one fused update per tile.
+  `experimental_fa_fragment_lowering` modes have only the fused update, one per
+  tile, and are no longer used for such a kernel. The fused update weighs a key
+  of the first block by `exp(score - tile maximum)` where the source forms
+  `exp(score - block maximum) * exp(block maximum - tile maximum)`, so a weight
+  the source keeps above zero could underflow, and an infinite value the source
+  leaves infinite came out `NaN` (seen on an M4 Max). A kernel written with
+  32-key blocks now gets the default shader under either opt-in: the half
+  accumulators report it with a warning and keep applying to 64-key blocks, and a
+  requested fragment lowering records `selected: "off"`, `reason: "source-blocks"`
+  on the kernel. The only source the fragment lowerings admitted has 32-key
+  blocks, so in this release none of them is selected.
 - A signed 32- or 64-bit sum, difference or product that leaves its type's range
   now wraps, as Triton's integer arithmetic does. The generic lowering wrote these
   as signed shader arithmetic, and the Metal shader compiler reads a signed sum as
@@ -1239,9 +1249,11 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   `MetalNonRecoverableError`. If it fails, compilation refuses with no fallback.
 - Generic backward stride lowering for the reporter's triangle-attention backward
   kernels, which use derived contiguous strides and boolean masks.
-- Add seven dense attention fragment compositions behind the new default-off
-  `MetalOptions(experimental_fa_fragment_lowering=...)` option (default `"off"`),
-  with source and precision admission checks and a public GPU test for each.
+- Add the default-off `MetalOptions(experimental_fa_fragment_lowering=...)` option
+  (default `"off"`) for seven dense attention fragment compositions, with source
+  and precision admission checks. No composition is selected in this release (see
+  Fixes: each fuses the two softmax updates of the one source it admits); a
+  request runs the default lowering and records why.
 - Admit full-storage, zero-offset dense rank-two fp16/fp32 transposes to the direct
   MPS route. Offset, partial, overlapping and gappy transposes keep the host route.
   Four transposed-B matmul cases fall from 1.08–1.26 ms to 0.21–0.26 ms per public

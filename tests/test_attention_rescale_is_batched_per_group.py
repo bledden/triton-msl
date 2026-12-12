@@ -133,7 +133,7 @@ def test_everything_outside_the_rescale_is_unchanged(monkeypatch):
         # 27,136 bytes one at a time; the shared scratch would need 33,280 of the 32,768.
         dict(head_dim=96, out_dtype="fp32", source_kv_block=32, mask_tail_scores=False),
         # A half accumulator keeps its own form.
-        dict(head_dim=64, out_dtype="fp16", source_kv_block=32, mask_tail_scores=False, half_accumulate=True),
+        dict(head_dim=64, out_dtype="fp16", half_accumulate=True),
     ],
 )
 def test_where_it_does_not_apply_the_text_is_the_earlier_one(monkeypatch, args):

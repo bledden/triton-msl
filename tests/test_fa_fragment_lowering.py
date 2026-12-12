@@ -45,28 +45,24 @@ def test_unknown_or_coerced_options_refuse(bad):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_real_lowerer_and_emitter_preserve_reviewed_sources(mode, monkeypatch):
+def test_real_lowerer_selects_the_default_source_for_every_requested_mode(mode, monkeypatch):
+    """The reviewed source is a 32-key block in the 64-key tile, and every composition keeps
+    one fused softmax update per tile where the source makes two. None replays the source's
+    blocks, so none is selected (tests/test_opt_in_attention_modes_keep_the_source_block_updates.py
+    has the device case): each request gets the default source and the reason. The reviewed
+    composition texts stay in the fixtures as the record of what was measured."""
     # The reviewed "off" source is the scratch rescale. The route now selects the register
     # rescale in its place (test_attention_rescale_in_registers.py proves the bytes equal);
-    # the switch restores the reviewed text, and no experimental mode uses the register form.
+    # the switch restores the reviewed text.
     monkeypatch.setattr(_msl_templates, "_FA_RESCALE_IN_REGISTERS", False)
     source, metadata, low = lower(mode)
-    if mode in ARMS:
-        assert source == (FIXTURES / (ARMS[mode] + ".metal")).read_text()
-    else:
-        # F+B is a NEW source. Only its final private scratch barriers change.
-        old = (FIXTURES / "F_U.metal").read_text()
-        # Select all four epilogue rows, not just the last one.
-        cut = old.index("    {\n\n        for (uint t=0u;t<TPG;t++) {", old.index("// one partial tail block"))
-        assert old[cut:].count("threadgroup_barrier(") == 8
-        assert source == old[:cut] + old[cut:].replace("threadgroup_barrier(", "simdgroup_barrier(")
+    assert source == (FIXTURES / "C.metal").read_text()
     assert low.effective_block_size == 256
     assert low._flash_attention == ("flash_attention", source, 256)
     if mode == "off":
         assert "fa_fragment_lowering" not in metadata
     else:
-        assert metadata["fa_fragment_lowering"] == dict(requested=mode, selected=mode, reason="selected")
-        assert "for (uint rb=" not in source and "@ROW@" not in source
+        assert metadata["fa_fragment_lowering"] == dict(requested=mode, selected="off", reason="source-blocks")
     assert "source KV tail: 32" in source
     assert "isfinite" in source and "? NAN" in source
 
@@ -97,12 +93,19 @@ def test_real_source_neighbors_keep_original_route(tmp_path, mutation, reason):
 
 
 def test_half_accumulation_does_not_activate_composition(monkeypatch):
+    # The reviewed source has a 32-key block: the opt-in half accumulators are not applied to
+    # it either (they also keep one update per tile), and the route says so.
     monkeypatch.setenv("TRITON_MSL_FA_HALF_ACCUM", "1")
-    baseline, _, _ = lower("off")
-    assert "simdgroup_half8x8 o[4][TPG]" in baseline
-    source, metadata, _ = lower("shared")
+    with pytest.warns(UserWarning, match="TRITON_MSL_FA_HALF_ACCUM=1 is not applied"):
+        baseline, _, _ = lower("off")
+    assert "simdgroup_half8x8 o[4][TPG]" not in baseline
+    with pytest.warns(UserWarning, match="TRITON_MSL_FA_HALF_ACCUM=1 is not applied"):
+        source, metadata, _ = lower("shared")
     assert source == baseline
-    assert metadata["fa_fragment_lowering"]["reason"] == "precision"
+    assert metadata["fa_fragment_lowering"]["reason"] == "source-blocks"
+    assert maker(64, 32, 64, out_dtype="fp16", half_accumulate=True, fragment_lowering="off")
+    with pytest.raises(ValueError, match="fragment lowering outside prepared scope: precision"):
+        maker(64, 32, 64, out_dtype="fp16", half_accumulate=True, fragment_lowering="shared")
 
 
 @pytest.mark.parametrize(
@@ -132,6 +135,7 @@ def test_half_accumulation_does_not_activate_composition(monkeypatch):
         dict(runtime_scale=True),
         dict(grid_3d=True),
         dict(runtime_neg_inf=True),
+        dict(),  # the once-prepared scope itself: two source updates per tile
     ],
 )
 def test_direct_maker_cannot_expand_scope(updates):
@@ -149,31 +153,6 @@ def test_other_default_emissions_byte_identical(row):
             args[name] = tuple(args[name])
     source = maker(**args)
     assert hashlib.sha256(source.encode()).hexdigest() == row["sha256"]
-
-
-def test_shared_output_lifetime_and_ownership():
-    source, _, _ = lower("shared-output")
-    # Both full/tail publish before every group reads coefficients. Their end
-    # barriers retire those reads before any future coefficient/epilogue write.
-    blocks = source.split("// Replicate each row coefficient")[1:]
-    assert len(blocks) == 2
-    for block in blocks:
-        publish = block.index("on_scratch[lid] =")
-        first_read = block.index("simdgroup_load(coefficient,")
-        assert "threadgroup_barrier(mem_flags::mem_threadgroup);" in block[publish:first_read]
-        last_read = block.index("simdgroup_load(coefficient, on_scratch + 3u*64u")
-        pv = block.index("simdgroup_multiply_accumulate(o[3][t]", last_read)
-        assert "threadgroup_barrier(mem_flags::mem_threadgroup);" in block[pv:]
-    # 256 writers publish exactly 32x8 coefficients; each matrix row is constant.
-    assert set(range(256)) == {row * 8 + col for row in range(32) for col in range(8)}
-    for group in range(8):
-        own = {group * 64 + lane + step for lane in range(32) for step in (0, 32)}
-        assert own == set(range(group * 64, (group + 1) * 64))
-        for other in range(8):
-            if group != other:
-                assert not own & set(range(other * 64, (other + 1) * 64))
-    # Final normalization, masks and stores remain byte equal to the accepted F_U.
-    assert source.count("simdgroup_barrier(mem_flags::mem_threadgroup);") == 9  # 8 output + 1 tail staging
 
 
 def test_renderer_expands_only_owned_placeholder():

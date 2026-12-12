@@ -62,7 +62,9 @@ def test_coefficients_are_published_after_the_last_partial_read_and_before_the_l
     for at in writes:
         before, after = registers[:at], registers[at:]
         # A barrier separates the write from the last read of either partial before it...
-        last_read = max(before.rfind("tg_pmax[r*8u+j]"), before.rfind("tg_psum[r*8u+j]"), before.rfind("tg_pmax[pr*8u+j]"))
+        last_read = max(
+            before.rfind("tg_pmax[r*8u+j]"), before.rfind("tg_psum[r*8u+j]"), before.rfind("tg_pmax[pr*8u+j]")
+        )
         assert "threadgroup_barrier(" in before[last_read:]
         # ...and from the first fragment load after it.
         assert after.index("threadgroup_barrier(") < after.index("simdgroup_load(coeff")
@@ -78,7 +80,7 @@ def test_coefficients_are_published_after_the_last_partial_read_and_before_the_l
 @pytest.mark.parametrize(
     "args",
     [
-        dict(head_dim=64, out_dtype="fp16", half_accumulate=True, **SOURCE_BLOCKS),  # half accumulators
+        dict(head_dim=64, out_dtype="fp16", half_accumulate=True),  # half accumulators
         dict(head_dim=64, out_dtype="fp32", source_kv_block=16, unmasked_kv=("K", "V")),  # four source blocks a tile
     ],
 )
@@ -218,7 +220,24 @@ def _varlen_forms(torch, dtype, dim, causal, monkeypatch, tmp_path):
     kernel = triton.jit((programs._varlen_causal_fwd if causal else programs._varlen_fwd).fn)
     x = torch.zeros((32, 2, dim), dtype=dtype, device="mps")
     cu = torch.tensor([0, 32], dtype=torch.int32, device="mps")
-    kernel[(1, 2)](x, x, x, torch.empty_like(x), cu, cu, *x.stride(), *x.stride(), *x.stride(), *x.stride(), 2, 32, 0.125, 32, 32, dim)
+    kernel[(1, 2)](
+        x,
+        x,
+        x,
+        torch.empty_like(x),
+        cu,
+        cu,
+        *x.stride(),
+        *x.stride(),
+        *x.stride(),
+        *x.stride(),
+        2,
+        32,
+        0.125,
+        32,
+        32,
+        dim,
+    )
     torch.mps.synchronize()
     compiled = [k for cache in kernel.device_caches.values() for k in cache[0].values()]
     assert len(compiled) == 1

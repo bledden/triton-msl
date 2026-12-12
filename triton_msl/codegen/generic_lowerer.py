@@ -150,6 +150,32 @@ def _fa_half_accumulate(out_dtype) -> bool:
     return out_dtype in ("f16", "fp16")
 
 
+def _fa_half_accumulate_for(out_dtype, source_block, tile=64) -> bool:
+    """The opt-in half accumulators, for a source whose key block is ``source_block`` wide.
+
+    The half-accumulate shader makes one softmax update per ``tile`` keys. A source with a
+    narrower key block makes one per block, and the fused update is a different recurrence:
+    a weight the source keeps above zero can underflow in it, and an infinite value the
+    source leaves infinite comes out NaN. Such a kernel gets the default shader, which
+    replays each block's update, and the opt-in is reported as not applied.
+    """
+    if not _fa_half_accumulate(out_dtype):
+        return False
+    if type(source_block) is int and 0 < source_block < tile:
+        import warnings
+
+        warnings.warn(
+            "TRITON_MSL_FA_HALF_ACCUM=1 is not applied to this attention kernel: its source "
+            f"updates the softmax once per {source_block} keys and the half-accumulate shader "
+            f"once per {tile}. The default float32-accumulate shader is used; a kernel "
+            f"written with {tile}-key blocks keeps the opt-in.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return False
+    return True
+
+
 from triton_msl.codegen._lowerer_detection import _DetectionMixin
 from triton_msl.codegen._lowerer_batched_dot import _BatchedDotMixin
 from triton_msl.codegen._lowerer_dot_kchunk import _DotKChunkMixin
@@ -14576,7 +14602,7 @@ class GenericLowerer(
             out_dtype=info["out_dtype"],
             kernel_name=name,
             v_head_dim=info["v_head_dim"],
-            half_accumulate=_fa_half_accumulate(info["out_dtype"]),
+            half_accumulate=_fa_half_accumulate_for(info["out_dtype"], int(info["block_n"])),
             source_block_ends=int(info["block_n"]),
             # The witness above proved the source's one key loop is range(0, N_CTX, BN): every
             # key block for every query tile. A causal mask on the score does not stop it, and a
@@ -16849,9 +16875,12 @@ class GenericLowerer(
             except MetalNonRecoverableError:
                 _q_plan = None
         _round_p = getattr(self, "_fa_rounding", {}).get("round_p")
+        # Asked once: a source key block narrower than the tile does not get the opt-in half
+        # accumulators (and the reason is reported once).
+        _half_accumulate = _simd and _fa_half_accumulate_for(info["out_dtype"], block_n)
         if (
             _simd
-            and _fa_half_accumulate(info["out_dtype"])
+            and _half_accumulate
             and _round_p
             and (block_n != 64 or (_round_p == "bfloat" and _role_types["out"] == "f16"))
         ):
@@ -16884,7 +16913,7 @@ class GenericLowerer(
                     op_name="tt.dot",
                 )
             requested = validate_mode(getattr(self.options, "experimental_fa_fragment_lowering", "off"))
-            half_accumulate = _fa_half_accumulate(info["out_dtype"])
+            half_accumulate = _half_accumulate
             rounding = getattr(self, "_fa_rounding", {})
             # The Q product where the source forms it (see _fa_q_product_plan).
             if _q_plan is None:

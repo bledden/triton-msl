@@ -185,10 +185,14 @@ def test_a_source_that_narrows_the_probability_itself_is_lowered_or_refused(bm, 
     assert ("float mr = m_was;" in msl) == (bn == 32)
 
 
-def test_half_accumulators_leave_a_per_block_narrowing_to_the_tiled_shader(narrowed_dir, monkeypatch):
-    """The opt-in half accumulators have no float P tile to rescale a block's narrowed P in."""
+def test_half_accumulators_are_not_applied_to_a_per_block_narrowing(narrowed_dir, monkeypatch):
+    """The opt-in half accumulators keep one update per 64-key tile and have no float P tile
+    to rescale a block's narrowed P in: a 32-key source gets the default matrix shader."""
+    default = _lowered(_narrowed(narrowed_dir), "fp16", _constants(32, 32, 64))
     monkeypatch.setenv("TRITON_MSL_FA_HALF_ACCUM", "1")
-    assert TILED in _lowered(_narrowed(narrowed_dir), "fp16", _constants(32, 32, 64))
+    with pytest.warns(UserWarning, match="TRITON_MSL_FA_HALF_ACCUM=1 is not applied"):
+        assert _lowered(_narrowed(narrowed_dir), "fp16", _constants(32, 32, 64)) == default
+    assert MATRIX in default and "simdgroup_half8x8 o[4][TPG]" not in default
     msl = _lowered(_narrowed(narrowed_dir), "fp16", _constants(32, 64, 64))
     assert MATRIX in msl and "tgP[pr*BN+cj] = half(p);" in msl
 

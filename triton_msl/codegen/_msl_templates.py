@@ -2191,12 +2191,18 @@ def make_flash_attention_kernel_simdgroup(
         raise ValueError("half accumulators cannot hold this source's narrowed P")
     if _split_p and fragment_lowering != "off":
         raise ValueError("a P narrowed per source key block needs the default fragment lowering")
+    if half_accumulate and _p_src_block is not None and 0 < _p_src_block < BLOCK_N:
+        raise ValueError(
+            f"half accumulators keep one update per {BLOCK_N}-key tile and this source takes "
+            f"one update per source key block ({_p_src_block} keys)"
+        )
     # A tile that holds several of the source's key blocks replays each block's own update:
     # its maximum, acc * alpha in float32, then its value product added (the source's
     # tt.dot(p, v, acc * alpha)). One fused update for the tile would form every probability
     # against the tile's maximum, and a block whose product overflows float32 would come out
     # finite where the source's stays infinite. The opt-in half accumulators and the
-    # experimental fragment lowerings keep the fused form.
+    # experimental fragment lowerings have only the fused form, so neither is emitted for
+    # such a source (refused above, and by the fragment scope).
     _exact = not half_accumulate and fragment_lowering == "off"
     _n_sub = (
         BLOCK_N // _p_src_block

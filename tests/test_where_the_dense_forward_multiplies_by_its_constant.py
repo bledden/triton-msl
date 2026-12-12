@@ -902,7 +902,9 @@ def _run_mla(type_name, dims, form):
 )
 def test_mla_forward_is_the_source(type_name, dims, round_q, form, cold_caches, maker_spy):
     got, want = _run_mla(type_name, dims, form)
-    assert maker_spy == [("make_flash_attention_kernel_simdgroup", round_q, None)]
+    # The float16 128 + 64 layout also gets the direct-input kernel: the same maker, twice.
+    emissions = 2 if (type_name, dims) == ("f16", (128, 64, 128)) else 1
+    assert maker_spy == [("make_flash_attention_kernel_simdgroup", round_q, None)] * emissions
     _compare(got, want, type_name, f"MLA {type_name} {dims} {form}")
 
 
