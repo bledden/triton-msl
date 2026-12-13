@@ -439,16 +439,31 @@ occupancy-starved gained a deterministic two-pass split-K.
 
 ## Memory kept per compiled kernel
 
-A program that compiles many distinct kernels in one process, such as an
-autotuning sweep, keeps a small amount of memory for each one after the kernel
-itself is dropped. On Python 3.14 with PyTorch 2.12.1 this measured about 10 KB
-per distinct kernel for small kernels. It has three separate sources:
+How much memory a long-running process uses depends on how many different
+kernels it compiles and which ones Triton still holds. Calling a fixed set of
+kernels repeatedly is different from creating new specializations in a loop.
 
-- **The backend's Metal-source cache.** The generated Metal source of every
-  kernel compiled or loaded in the process is kept in memory for the life of the
-  process, so its size follows the size of the generated source. It is never
-  evicted.
-- **Triton's own registries** of compiled functions and types.
+For example, a development build on an M4 Max (pure Python backend,
+CPython 3.14, PyTorch 2.12.1) ran two batches of 2,000 small kernels on the
+direct MPS path. After the caller dropped its references, the increase in
+live host allocations averaged the following amounts.
+
+- **72 KB per specialization** for a single JIT function with 2,000 different
+  compile-time arguments. Triton still held the function and all its compiled
+  specializations.
+- **30 KB per kernel** for 2,000 generated functions that reused one registry
+  name. Only the last function remained registered.
+
+These figures measure host allocations for those examples. They are separate
+from GPU tensor memory and disk caches. Kernel size, runtime and naming
+patterns affect the result.
+
+- The backend keeps generated Metal source and metadata by content key.
+  On the direct MPS path it also caches compiled libraries by full shader
+  source and remembers sources marked unsupported. These collections have
+  no automatic eviction.
+- Triton's registries can keep functions and their compiled specializations
+  alive after your code drops its references.
 - **840 bytes per kernel inside Triton, on some stacks only.** Triton sets three
   attributes on its code builder. On Python 3.12 or later, when PyTorch is
   imported before Triton, those attributes (the compile options and two small
@@ -456,7 +471,14 @@ per distinct kernel for small kernels. It has three separate sources:
   backend is never handed the builder and does not work around this. It does not
   occur on Python 3.10 or 3.11, or when Triton is imported first.
 
-The backend keeps nothing per launch.
+Launch checks use bounded caches. The host path reuses pooled buffers and
+can retain buffers after a failed submission while completion is uncertain.
+
+For long tuning sweeps, reuse JIT functions and pass changing values as
+runtime arguments where the algorithm permits it. If you need to bound a
+sweep's process lifetime, run batches in separate workers and let each
+worker finish before replacing it. A fresh process pays initialization
+costs again and can still reuse disk caches.
 
 ## Tuning flags
 
