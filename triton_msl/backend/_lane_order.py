@@ -387,6 +387,11 @@ class LaunchCheck:
             and not threads[1]
             and (alone or only_first)
         )
+        # One lane written for several threads: every thread performs each access the shader
+        # did not guard to one of them, so such an access is not that one lane's alone.
+        self.repeated = (
+            self.block == 1 and isinstance(threads, list) and len(threads) == 2 and not threads[1] and not alone
+        )
         self.cache = {}
         # The elements each access reaches, per grid and scalar arguments (``outside``).
         self.spans = {}
@@ -1204,7 +1209,7 @@ class LaunchCheck:
                     # Row by row the same lane, and no claim about which lane of a
                     # wider access it is.
                     lane = -(1 << 58) + np.arange(size, dtype=np.int64).reshape(shape)
-                elif size == self.block:
+                elif size == self.block and not self.repeated:
                     lane = np.arange(size, dtype=np.int64).reshape(shape) + (
                         shapes.setdefault(shape, len(shapes)) << 40
                     )
