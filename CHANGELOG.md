@@ -18,7 +18,7 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   created with explicit ownership on every PyObjC version, Python 3.10
   included. The PyObjC requirement is unchanged (10.0 or later).
 - Release Triton's compiler context when a compiled kernel is dropped. With
-  PyTorch imported before Triton on Python 3.12 or later, each distinct kernel
+  PyTorch imported before Triton, each distinct kernel
   left its whole MLIR context behind, about 690 KB of process memory per
   kernel as measured on Python 3.14. 0.3.0 behaves the same way.
 - A cache clear that lands right after a kernel's Metal library is published
@@ -839,8 +839,8 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
   development called Python 3.11 APIs (`sys.exception()` and
   `BaseException.add_note`). They now use `sys.exc_info()` and add the note only
   when the exception has `add_note`; the original exception still propagates.
-  Python 3.10 itself was not run: the check is a static source test and unit tests
-  on Python 3.14.
+  A static source test and unit tests on Python 3.14 check this, and the full
+  suite has since run on CPython 3.10.22 in pure mode.
 - The package licence expression is now `MIT AND BSD-3-Clause`. The `applegpu`
   static decoder is vendored as `triton_msl._vendor.applegpu` under its BSD-3-Clause
   licence, so the disassembly helper works from an installed wheel. 0.3.0 looked
@@ -1381,8 +1381,9 @@ Xcode 27.2, CPython 3.14):
 ### Not tested
 
 - M1, M2, M3 and M5 hardware; all testing used one M4 Max.
-- Python versions other than CPython 3.14. The native wheel is built for 3.14
-  only, and the pure wheel was not run on Python 3.10 to 3.13.
+- GPU workflows on Python 3.11, 3.12 and 3.13. The native wheel is built for
+  3.14 only. The pure package ran its full suite on CPython 3.14 and 3.10; no
+  Triton build was available for the versions in between.
 - Older macOS releases and toolchains.
 
 ## 0.3.0 - 2026-09-16

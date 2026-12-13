@@ -13,17 +13,23 @@ does not carry the Python launcher's allocation, argument and assertion checks.
 
 ### Requirements
 
-- Apple Silicon Mac (M1 or later)
-- macOS 14 (Sonoma) or later. 0.3.0 was validated through macOS 26.6 (Tahoe).
-  0.4.0 was tested on macOS 26.7 with Xcode 27.2; older macOS releases and
-  toolchains were not retested.
+- Apple Silicon Mac. M1 or later is the target; 0.4.0 was tested on one M4 Max
+  and on no other chip.
+- macOS 14 (Sonoma) or later for the pure wheel; the native wheel needs macOS 15
+  or later. 0.3.0 was validated through macOS 26.6 (Tahoe). 0.4.0 was tested on
+  macOS 26.7 with Xcode 27.2 only; macOS 14 and 15 were not run.
 - Xcode Command Line Tools: `xcode-select --install`
   - On **macOS 26 (Tahoe) / Xcode 26**, the Metal shader compiler ships as a
     separate on-demand component. If `xcrun metal --version` reports a missing
     Metal Toolchain, install it once with
     `sudo xcodebuild -downloadComponent MetalToolchain`.
-- Python 3.10+. 0.4.0 testing used CPython 3.14.4; Python 3.10 to 3.13 were not run.
-- PyTorch 2.12+ (2.5+ for the zero-copy MPS fast path; `torch.compile` is developed + tested against 2.12) and Triton 3.7.0
+- Python 3.10+. 0.4.0 testing used CPython 3.14.4 (native and pure) and CPython
+  3.10.22 (pure, with Triton built locally from the pinned revision, without
+  MLX). Python 3.11 to 3.13 were only import-checked: no Triton build for them
+  was available.
+- PyTorch 2.12+ and Triton 3.7.0. 0.4.0 was tested with PyTorch 2.12.1 only. The
+  zero-copy MPS fast path needs `torch.mps.compile_shader` (PyTorch 2.5+), but no
+  PyTorch older or newer than 2.12.1 was run.
 
 ### Install
 
@@ -70,7 +76,7 @@ binary production adds `cpp_scalar_cfg_metallib_sha256`. These are compilation
 records; `binary_route` remains the selected binary route and the records alone
 do not establish GPU execution or timing.
 
-If you're on the exact platform tuple **Python 3.14 / macOS 15+ / Apple Silicon (M1–M5)**, an unofficial prebuilt Triton wheel is attached to the [GitHub releases](https://github.com/bledden/triton-msl/releases/tag/triton-wheel-3.7.0-cp314-macos-arm64) so you can skip the build:
+If you're on the exact platform tuple **Python 3.14 / macOS 15+ / Apple Silicon**, an unofficial prebuilt Triton wheel is attached to the [GitHub releases](https://github.com/bledden/triton-msl/releases/tag/triton-wheel-3.7.0-cp314-macos-arm64) so you can skip the build:
 
 ```bash
 pip install https://github.com/bledden/triton-msl/releases/download/triton-wheel-3.7.0-cp314-macos-arm64/triton-3.7.0+git4da2e268-cp314-cp314-macosx_15_0_arm64.whl
@@ -465,11 +471,12 @@ patterns affect the result.
 - Triton's registries can keep functions and their compiled specializations
   alive after your code drops its references.
 - **840 bytes per kernel inside Triton, on some stacks only.** Triton sets three
-  attributes on its code builder. On Python 3.12 or later, when PyTorch is
+  attributes on its code builder. On Python 3.14, when PyTorch is
   imported before Triton, those attributes (the compile options and two small
   dictionaries; six Python objects) are not released when the builder is. The
   backend is never handed the builder and does not work around this. It does not
-  occur on Python 3.10 or 3.11, or when Triton is imported first.
+  occur on Python 3.10, or when Triton is imported first. Python 3.11 to 3.13
+  were not measured.
 
 Launch checks use bounded caches. The host path reuses pooled buffers and
 can retain buffers after a failed submission while completion is uncertain.

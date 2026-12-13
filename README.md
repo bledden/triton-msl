@@ -50,8 +50,8 @@ artifacts and their hashes.
 
 ## Install
 
-You need an Apple Silicon Mac, macOS 14+, Python 3.10+, Xcode Command Line Tools,
-PyTorch and Triton. The current integration is developed against PyTorch 2.12
+You need an Apple Silicon Mac, macOS 14+ (macOS 15+ for the native wheel),
+Python 3.10+, Xcode Command Line Tools, PyTorch and Triton. The current integration is developed against PyTorch 2.12
 and Triton 3.7.0.
 
 ```bash
