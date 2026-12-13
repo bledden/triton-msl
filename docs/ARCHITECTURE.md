@@ -278,7 +278,7 @@ non-aligned one is staged through a pre-allocated page-aligned buffer pool (one
 
 Earlier versions could not dispatch MPS tensors directly (PyTorch's MPS backend
 does not expose `MTLBuffer` handles, and a raw `memmove` to `data_ptr()` corrupts
-MPS buffer tracking). `torch.mps.compile_shader` (PyTorch ≥ 2.5) removed that
+MPS buffer tracking). `torch.mps.compile_shader` removed that
 limitation by running the kernel inside the MPS stream itself, so MPS tensors no
 longer need a host intermediate.
 

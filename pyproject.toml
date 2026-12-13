@@ -47,7 +47,7 @@ dependencies = [
 [project.optional-dependencies]
 triton = [
     "triton==3.7.0",
-    # torch.mps.compile_shader (the zero-copy MPS fast path) needs >=2.5; the
+    # The zero-copy MPS fast path uses torch.mps.compile_shader; the
     # torch.compile / inductor integration is developed + tested against 2.12.
     "torch>=2.12.0",
 ]

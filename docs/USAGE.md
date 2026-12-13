@@ -25,11 +25,15 @@ does not carry the Python launcher's allocation, argument and assertion checks.
     `sudo xcodebuild -downloadComponent MetalToolchain`.
 - Python 3.10+. 0.4.0 testing used CPython 3.14.4 (native and pure) and CPython
   3.10.22 (pure, with Triton built locally from the pinned revision, without
-  MLX). Python 3.11 to 3.13 were only import-checked: no Triton build for them
-  was available.
-- PyTorch 2.12+ and Triton 3.7.0. 0.4.0 was tested with PyTorch 2.12.1 only. The
-  zero-copy MPS fast path needs `torch.mps.compile_shader` (PyTorch 2.5+), but no
-  PyTorch older or newer than 2.12.1 was run.
+  MLX). On Python 3.11 through 3.13 we checked local package builds and
+  imports. GPU workflows on these versions remain untested.
+- PyTorch 2.12+ and Triton 3.7.0. The zero-copy MPS fast path uses
+  `torch.mps.compile_shader`. We tested PyTorch 2.12.1.
+
+For direct access to the internal driver or compiler, run `import triton`
+first. Otherwise Triton 3.7.0 can try to register a partially initialized
+backend and report zero concrete subclasses. Ordinary kernels can use the
+public Triton imports shown below.
 
 ### Install
 
@@ -499,7 +503,7 @@ The legacy parser and half accumulation are separate, default-off opt-ins:
 | `TRITON_MSL_MATMUL_AUTOTUNE=0` | Pin matmul tile selection to the fixed `(4,4)` blocking (M%32≠0 / N%32≠0 shapes drop to the generic path instead of the finer M%8/N%8 rescue tiles) |
 | `TRITON_MSL_MEPT=0` | Disable the multi-element-per-thread register-array model |
 | `TRITON_MSL_LEGACY=1` | Opt **in** to the heuristic legacy text parser (off by default, it can be silent-wrong) |
-| `TRITON_MSL_FA_HALF_ACCUM=1` | Opt **in** to fp16 (half) MMA accumulators in FlashAttention. Off by default; fp16 kernels only, a no-op for fp32. Accuracy depends on the inputs, shape and accumulation order; no universal maximum-error bound is provided. Applies only to kernels written with 64-key blocks (`BLOCK_N=64`): the half shader makes one softmax update per 64 keys, so a kernel with narrower blocks gets the default shader and a warning. Probabilities are held in half precision, so a weight below about 6e-8 is zero and an infinite value with a smaller weight gives `NaN` where the default shader gives infinity. Validate it for your workload before enabling it. The historically reported ~4% speedup has not been revalidated on this tree. |
+| `TRITON_MSL_FA_HALF_ACCUM=1` | Opt in to fp16 MMA accumulators for fp16 FlashAttention with `BLOCK_N=64`. The default is off. This setting has no effect on fp32. Narrower blocks use the default shader with a warning. A small probability can round to zero in fp16. Multiplying it by an infinite value can then give `NaN` where the default shader gives infinity. Accuracy depends on inputs, shape and accumulation order. Validate your workload before enabling this mode. There is no universal error bound and the historical ~4% speedup has not been revalidated on this tree. |
 | `TRITON_MSL_LAUNCH_MEMO=0` | Run every launch check on every launch. By default a launcher remembers a check that passed (the lane-order check, the matmul grid storage proof and the fast matmul output-overlap check) under every value the check reads: grid, scalar values or payloads, and per tensor the storage, its size, the view offset, element width and data pointer. A later launch with the same values skips the check; any other value or a non-exact tensor or scalar type takes the check (`torch.nn.Parameter` counts as a tensor for the lane-order check only), and so does a launch with an enter hook for the two matmul checks, which run after the hook. A refusal is never remembered, and neither is a check that passed while one of those values changed under it: after a pass the values are read again, and the pass is kept only if they are the ones read before the check. |
 | `TRITON_MSL_LAUNCH_MEMO_VERIFY=1` | Test mode for the memo: on every remembered launch the check runs too, at the same point, and a disagreement raises `LaunchMemoDisagreement` instead of launching. |
 | `TRITON_MSL_LAUNCH_MEMO_DIAG=1` | Count memo hits, misses, bypasses and evictions per kernel and check (`triton_msl.backend._launch_memo.diagnostics()`). Off by default so the counting does not cost time. All three memo flags are read once, when the first kernel launcher is built in the process (the first kernel that is compiled or loaded from the cache), not when `triton_msl` is imported; a change made after that is not seen. |
