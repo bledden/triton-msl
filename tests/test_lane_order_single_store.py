@@ -319,7 +319,7 @@ def test_a_store_of_one_element_computes_what_the_source_computes(one, device):
 # (the launch, the one-element stores' places among the kernel's accesses, the stored cells)
 GUARDED = [
     (case("counter, 64", _counter, [whole(1), whole(64), blank(64)], BLOCK=64), [3], ["C[0] = "]),
-    (case("counter, one lane", _counter, [whole(1), whole(1), blank(1)], BLOCK=1), [1, 3], ["Y[0] = ", "C[0] = "]),
+    (case("counter, one lane", _counter, [whole(1), whole(1), blank(1)], BLOCK=1), [], ["Y[0] = ", "C[0] = "]),
     (case("counter, 4096", _counter, [whole(1), whole(4096), blank(4096)], BLOCK=4096), [3], ["C[0] = "]),
     (case("accumulate, 64", _accumulate, [whole(1), whole(64)], BLOCK=64), [2], ["Q[0] = "]),
     (case("twice, 64", _twice, [whole(1), whole(64), blank(64)], BLOCK=64), [2, 3], ["C[0] = ", "C[0] = "]),
@@ -342,6 +342,12 @@ def test_a_store_of_one_element_is_guarded_and_listed_in_the_plan(one, single, s
     shader = [line.strip() for line in binary.asm["msl"].splitlines()]
     found = [line for line in shader if any(store in line for store in stores)]
     assert len(found) == len(stores), found
+    if one.constants["BLOCK"] == 1:
+        # A one-thread group needs no guard. Verify both the launch and the proof.
+        assert binary.metadata.block_size == binary.packed_metadata[3] == 1
+        assert binary.run._access_plan["threads"] == [1, False]
+        assert all(line.startswith(tuple(stores)) for line in found)
+        return
     for line in found:
         # Lane 0 alone: by its thread index, or by its element where a thread walks several lanes.
         assert line.startswith(("if (lid == 0u) { ", "if (_loop_e == 0u) { ")), line

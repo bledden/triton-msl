@@ -2188,18 +2188,15 @@ class GenericLowerer(
 
         # Use BLOCK_SIZE from the kernel (graph.block_size), not num_warps * 32.
         # For 2D kernels, block_size = product of all dims.
-        # For scalar-only kernels (no tt.make_range), use 1 thread.
         if self._is_2d and self._effective_2d_shape:
             block_size = 1
             for d in self._effective_2d_shape:
                 block_size *= d
         else:
             block_size = self.graph.block_size
-        if not self._has_tensor_ops():
-            block_size = 1
 
         # For kernels with constant tensors (e.g. tl.full) but no make_range,
-        # graph.block_size may be too small (defaults to num_warps*32).
+        # graph.block_size is a default and can be too small or too large.
         # Scan immutable native result shapes to find the actual max tensor size.
         # Walk nested regions too: a tensor living only inside an scf.for / scf.if body
         # is just as real, and missing it leaves the kernel sized for the narrower
@@ -2212,7 +2209,7 @@ class GenericLowerer(
                 if getattr(_o, "else_ops", None):
                     yield from _scan_nested(_o.else_ops)
 
-        max_tensor_size = block_size
+        max_tensor_size = 1
         for ssa in _scan_nested(self.graph.ops):
             for shape in self._native_shapes_for_op(ssa):
                 if not shape:
@@ -2222,7 +2219,12 @@ class GenericLowerer(
                     total *= d
                 if total > max_tensor_size:
                     max_tensor_size = total
-        if max_tensor_size > block_size:
+        if max_tensor_size == 1:
+            # Triton can fold away arange(0, 1) but keep one-element tensors.
+            # The walker's default width would then repeat scalar effects
+            # (including an in-place noinline call) on every physical thread.
+            block_size = 1
+        elif max_tensor_size > block_size:
             # No 1024 cap here. Capping meant that when the WIDEST tensor exceeded 1024
             # the widening was skipped entirely and the kernel kept the SMALLER tile's
             # block size -- silently truncating every wider tensor (a tl.sum over a
@@ -3665,25 +3667,6 @@ class GenericLowerer(
                 else:
                     return True  # integer (or any) output epilogue
         return False
-
-    def _has_tensor_ops(self) -> bool:
-        """Check if the kernel has any tensor-producing ops (tt.make_range, etc.).
-
-        Scalar-only kernels (no tensor operations) should use block_size=1
-        to avoid multiple threads racing on the same scalar memory locations.
-        """
-
-        def _check_ops(ops):
-            for ssa in ops:
-                if any(self._native_shapes_for_op(ssa)):
-                    return True
-                if ssa.region_ops and _check_ops(ssa.region_ops):
-                    return True
-                if ssa.else_ops and _check_ops(ssa.else_ops):
-                    return True
-            return False
-
-        return _check_ops(self.graph.ops)
 
     def _attention_store_arguments(self, forward_only=False):
         """Argument positions an attention kernel stores through, for the launch refusal.
