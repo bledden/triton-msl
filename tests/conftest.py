@@ -5,6 +5,7 @@ import os
 import platform
 import struct
 import subprocess
+import sys
 import tempfile
 
 import pytest
@@ -271,6 +272,29 @@ class MetalKernelRunner:
             b = bytes([view[i * 2], view[i * 2 + 1]])
             results.append(self._bf16_bytes_to_float(b))
         return results
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Leave no instance-level method on the launch singletons after a test.
+
+    ``monkeypatch.setattr(runtime, "dispatch", spy)`` undoes itself by setting the
+    bound method it read back on the instance.  That attribute then shadows the
+    class for the rest of the session, so a later test that patches the class
+    (the "this must not launch" guards do) would watch a method nothing calls.
+    The code after ``yield`` runs once every fixture of the test, ``monkeypatch``
+    included, has been torn down.
+    """
+    yield
+    driver = sys.modules.get("triton_msl.backend.driver")
+    if driver is None:
+        return
+    for instance in (getattr(driver, "_COMPILE_SHADER_RUNTIME", None), getattr(driver, "_metal_utils", None)):
+        own = getattr(instance, "__dict__", None)
+        if not own:
+            continue
+        for name in [n for n, v in own.items() if callable(v) and callable(getattr(type(instance), n, None))]:
+            del own[name]
 
 
 @pytest.fixture

@@ -144,18 +144,23 @@ def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy, monkeypa
     # dispatcher's switch picks which one runs; a NaN row stays local in both.
     monkeypatch.setattr(fa_dispatch, "_MLA_DIRECT_INPUTS", direct)
     # Direct selection may still fall back if library acquisition fails.
-    # Observe the argument layout actually dispatched, after that decision.
-    from triton_msl.backend.compile_shader_runtime import CompileShaderRuntime
+    # Observe the argument layout actually dispatched, after that decision, on
+    # the runtime the dispatcher uses: an earlier test can leave an instance
+    # attribute on it that a class-level spy would sit behind.
+    from tests.cache_helpers import patch_live_singleton_method
+    from triton_msl.backend.driver import _get_compile_shader_runtime
 
     submissions = []
-    dispatch = CompileShaderRuntime.dispatch
 
-    def record(self, lib, kernel_name, args, *, threads, group_size):
-        result = dispatch(self, lib, kernel_name, args, threads=threads, group_size=group_size)
-        submissions.append(len(args))
-        return result
+    def observe(_runtime, dispatch):
+        def record(lib, kernel_name, args, *, threads, group_size):
+            result = dispatch(lib, kernel_name, args, threads=threads, group_size=group_size)
+            submissions.append(len(args))
+            return result
 
-    monkeypatch.setattr(CompileShaderRuntime, "dispatch", record)
+        return record
+
+    patch_live_singleton_method(monkeypatch, _get_compile_shader_runtime, "dispatch", observe)
     torch.manual_seed(11502)
     mk = lambda width: torch.randn(MLA_Z, MLA_H, MLA_N, width, device="mps", dtype=torch.float16)
     qn, qr, kn, kr, v = mk(DN), mk(DR), mk(DN), mk(DR), mk(DV)
