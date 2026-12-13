@@ -887,6 +887,16 @@ claimed. The user guide is `docs/releases/0.4.0.md`.
 
 ### Fixes
 
+- A kernel whose widest block is one element (`tl.arange(0, 1)`, a one-element
+  `tl.full`) was written for 256 threads, and each of them ran the kernel's scalar
+  work. A direct store of one cell was guarded to one thread, and atomics were too,
+  but a called (`noinline`) function was not: a function that loads a cell, adds one
+  and stores it could add more than one. `[7, 1, 2, 2]` became `[13, 6, 3, 3]` where
+  the source gives `[8, 2, 3, 3]`, in about 1 of 100 launches, on MPS and on CPU
+  tensors. Such a kernel now runs one thread per program, like a kernel with no block
+  at all, and the launch check refuses a one-lane kernel written for several threads
+  when it reads and writes a cell outside that guard. Blocks of two or more elements
+  were already refused in this case and still are.
 - The causal MLA forward (two QK dots, nope and rope) skipped the key blocks past each
   query tile. Its source loops over every key block and masks the score, so a hidden
   key's value still enters `tt.dot(p, v, acc * alpha)`, and a NaN or infinity there
