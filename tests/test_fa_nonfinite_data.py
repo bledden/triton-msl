@@ -143,15 +143,19 @@ def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy, monkeypa
     # Q and K and the one that reads the four inputs where they are.  The
     # dispatcher's switch picks which one runs; a NaN row stays local in both.
     monkeypatch.setattr(fa_dispatch, "_MLA_DIRECT_INPUTS", direct)
-    chosen = []
-    real_direct = fa_dispatch._mla_direct_inputs
+    # Direct selection may still fall back if library acquisition fails.
+    # Observe the argument layout actually dispatched, after that decision.
+    from triton_msl.backend.compile_shader_runtime import CompileShaderRuntime
 
-    def direct_spy(*args, **kwargs):
-        text = real_direct(*args, **kwargs)
-        chosen.append(text is not None)
-        return text
+    submissions = []
+    dispatch = CompileShaderRuntime.dispatch
 
-    monkeypatch.setattr(fa_dispatch, "_mla_direct_inputs", direct_spy)
+    def record(self, lib, kernel_name, args, *, threads, group_size):
+        result = dispatch(self, lib, kernel_name, args, threads=threads, group_size=group_size)
+        submissions.append(len(args))
+        return result
+
+    monkeypatch.setattr(CompileShaderRuntime, "dispatch", record)
     torch.manual_seed(11502)
     mk = lambda width: torch.randn(MLA_Z, MLA_H, MLA_N, width, device="mps", dtype=torch.float16)
     qn, qr, kn, kr, v = mk(DN), mk(DR), mk(DN), mk(DR), mk(DV)
@@ -188,7 +192,7 @@ def test_mla_nan_q_row_is_row_local(cold_gpu_caches, fa_spy, maker_spy, monkeypa
     torch.mps.synchronize()
     assert fa_spy == [True]
     assert maker_spy == ["simd", "simd"]
-    assert chosen == [direct]
+    assert submissions == [29 if direct else 23]
 
     scale = 1.0 / math.sqrt(DN + DR)
     scores = (qn.float() @ kn.float().transpose(-2, -1) + qr.float() @ kr.float().transpose(-2, -1)) * scale
